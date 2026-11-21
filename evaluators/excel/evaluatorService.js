@@ -382,7 +382,11 @@ export async function evaluateExcelSubmission(jobData, jobId) {
         logger.info(`🐳 Excel Job ${jobId}: Using Docker sandbox container.`);
         report = await runExcelInDocker(tempWorkspace);
       } catch (dockerErr) {
-        logger.error(`Docker Excel execution encountered error: ${dockerErr.message}. Falling back to local engine.`);
+        logger.error(`Docker Excel execution encountered error: ${dockerErr.message}.`);
+        if (process.env.NODE_ENV === "production" && process.env.ALLOW_LOCAL_FALLBACK !== "true") {
+          throw new Error(`Docker Excel execution failed in production: ${dockerErr.message}. Local sandbox fallback is disabled for security.`);
+        }
+        logger.warn(`[ExcelEvaluator] Falling back to local engine in development/debug mode.`);
         try {
           report = await runLocalExcelEngine(originalFile, recalculatedFile, specFile, profileDir);
         } catch (localErr) {
@@ -390,6 +394,9 @@ export async function evaluateExcelSubmission(jobData, jobId) {
         }
       }
     } else {
+      if (process.env.NODE_ENV === "production" && process.env.ALLOW_LOCAL_FALLBACK !== "true") {
+        throw new Error(`Docker sandbox is unavailable in production. Local execution fallback is disabled for security.`);
+      }
       logger.info(`💻 Excel Job ${jobId}: Running via local engine.`);
       report = await runLocalExcelEngine(originalFile, recalculatedFile, specFile, profileDir);
     }
