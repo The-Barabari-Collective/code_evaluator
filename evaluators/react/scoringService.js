@@ -739,6 +739,7 @@ Grade each criterion strictly using discrete multipliers (1.0, 0.9, 0.8, 0.5, 0.
     rubricFeedback: rubricFeedback,
     warnings,
     execution_logs: githubReport || "",
+    evaluation_status: "COMPLETED",
     status,
     pass: isPassed,
     is_passed: isPassed,

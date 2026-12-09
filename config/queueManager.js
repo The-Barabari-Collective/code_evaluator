@@ -29,7 +29,7 @@ const QUEUE_CONFIG = {
   react: {
     jobName: 'react-job',
     concurrency: 2,
-    timeout: 45000,       // 45s hard ceiling
+    timeout: 120000,      // 120s ceiling (covers git clone + 60s Docker npm install/build + AI rubric scoring)
     description: 'React Component Evaluation'
   },
   

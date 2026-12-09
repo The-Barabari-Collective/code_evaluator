@@ -17,14 +17,22 @@ const SAFE_UNZIP_SCRIPT = path.join(__dirname, 'utils', 'safe_unzip.py');
 const TEMP_DIR = path.join(process.cwd(), 'temp');
 const MAX_ARCHIVE_BYTES = 50 * 1024 * 1024; // 50MB
 
-function isArchiveTarget(target) {
+const GIT_CLONE_HOSTS = new Set(['github.com', 'www.github.com', 'gitlab.com', 'www.gitlab.com', 'bitbucket.org', 'www.bitbucket.org']);
+
+function isGitRepoHostUrl(parsed) {
+  const host = parsed.hostname.toLowerCase();
+  if (!GIT_CLONE_HOSTS.has(host)) return false;
+  const pathLower = parsed.pathname.toLowerCase();
+  // Raw/blob/archive/release URLs on git hosts are files or archives, not cloneable repos or /tree/ links
+  return !/\/(blob|raw|archive|releases\/download)\//.test(pathLower);
+}
+
+export function isArchiveTarget(target) {
   if (!target || typeof target !== 'string') return false;
   const trimmed = target.trim();
-  if (trimmed.endsWith('.zip') || trimmed.endsWith('.tar.gz') || trimmed.endsWith('.tgz')) {
-    return true;
-  }
   try {
     const parsed = new URL(trimmed);
+    if (isGitRepoHostUrl(parsed)) return false;
     const host = parsed.hostname.toLowerCase();
     if (host.includes('drive.google.com') || host.includes('docs.google.com')) {
       return true;
@@ -37,7 +45,8 @@ function isArchiveTarget(target) {
       parsed.search.toLowerCase().includes('.zip')
     );
   } catch {
-    return false;
+    const lower = trimmed.toLowerCase();
+    return lower.endsWith('.zip') || lower.endsWith('.tar.gz') || lower.endsWith('.tgz');
   }
 }
 
@@ -156,11 +165,12 @@ async function downloadAndExtractArchive(archiveUrl, destFolder) {
   }
 }
 
-function isRemoteFile(target) {
+export function isRemoteFile(target) {
   if (!target || typeof target !== 'string') return false;
   const trimmed = target.trim();
   try {
     const parsed = new URL(trimmed);
+    if (isGitRepoHostUrl(parsed)) return false;
     const host = parsed.hostname.toLowerCase();
     const pathLower = parsed.pathname.toLowerCase();
     const isS3 = host.includes('amazonaws.com') || host.includes('s3');
