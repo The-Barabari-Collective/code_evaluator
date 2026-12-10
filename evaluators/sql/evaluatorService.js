@@ -7,6 +7,7 @@ import { fileURLToPath } from 'url';
 import logger from '../../config/logger.js';
 import { generateSqlFeedback } from './aiFeedback.js';
 import { loadSqlSubmission } from './submissionLoader.js';
+import { evaluateScoringContract } from './scoringContract.js';
 
 import dotenv from 'dotenv';
 
@@ -15,24 +16,104 @@ const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const MAX_SQL_SIZE_BYTES = 2 * 1024 * 1024; // 2MB
 
 /**
+ * Resolves per-assignment or global SQL evaluator rollout configuration.
+ * Supports instant rollback via manifest.engineVersion='legacy' or SQL_EVALUATOR_ENGINE_MODE='legacy'.
+ */
+export function resolveSqlEngineConfig(manifest = {}, env = process.env) {
+  const raw = String(manifest?.engineVersion || env?.SQL_EVALUATOR_ENGINE_MODE || 'v2').trim().toLowerCase();
+  const engineVersion = raw === 'legacy' ? 'legacy' : 'v2';
+  const shadowMode = Boolean(manifest?.shadowMode || String(env?.SQL_EVALUATOR_SHADOW_MODE || '').toLowerCase() === 'true');
+  return {
+    engineVersion,
+    rollbackActive: engineVersion === 'legacy',
+    shadowMode,
+  };
+}
+
+/**
  * Computes official SQL score strictly based on verified deterministic sandbox test results.
  * AI pedagogical feedback explains mistakes and provides learning guidance,
  * but never fabricates or inflates official correctness marks.
  */
+/**
+ * Applies bounded SQL AI Teacher arbitration on top of the deterministic scoring contract.
+ * Never overrides EVALUATION_ERROR, NOT_EVALUABLE, or security-blocked submissions.
+ */
+export function applySqlAiArbitration({
+  contractResult,
+  aiResult,
+  policyBlocked = false,
+  arbitrationEnabled = true,
+  maxDelta = null,
+}) {
+  const engineScore = contractResult?.final_score ?? null;
+  const evalStatus = contractResult?.evaluation_status;
+  if (
+    !arbitrationEnabled ||
+    policyBlocked ||
+    engineScore === null ||
+    evalStatus === 'EVALUATION_ERROR' ||
+    evalStatus === 'NOT_EVALUABLE' ||
+    !aiResult ||
+    typeof aiResult.final_score !== 'number' ||
+    !Number.isFinite(aiResult.final_score)
+  ) {
+    return {
+      finalScore: engineScore,
+      engineScore,
+      aiAdjustment: 0,
+      arbitrationAdjustments: [],
+      flaggedForReview: false,
+      criteriaResults: contractResult?.criteria_results || [],
+    };
+  }
+
+  let rawDelta = Math.round((aiResult.final_score - engineScore) * 100) / 100;
+  let flaggedForReview = Math.abs(rawDelta) > 20;
+  let finalScore = Math.min(100, Math.max(0, Math.round(aiResult.final_score * 100) / 100));
+
+  if (typeof maxDelta === 'number' && Number.isFinite(maxDelta) && maxDelta > 0 && Math.abs(rawDelta) > maxDelta) {
+    rawDelta = Math.sign(rawDelta) * maxDelta;
+    finalScore = Math.min(100, Math.max(0, Math.round((engineScore + rawDelta) * 100) / 100));
+    flaggedForReview = true;
+  }
+
+  const aiBreakdown = Array.isArray(aiResult.breakdown) ? aiResult.breakdown : [];
+  const updatedCriteria = (contractResult?.criteria_results || []).map((c, idx) => {
+    const match = aiBreakdown.find((b) =>
+      (b.criterion_id && b.criterion_id === c.criterion_id) ||
+      (b.item || '').toLowerCase().trim() === (c.title || '').toLowerCase().trim()
+    ) || aiBreakdown[idx];
+    if (!match || typeof match.awarded !== 'number' || !Number.isFinite(match.awarded)) {
+      return c;
+    }
+    const clamped = Math.max(0, Math.min(c.max_marks, Math.round(match.awarded * 100) / 100));
+    return { ...c, earned_marks: clamped };
+  });
+
+  if (updatedCriteria.length > 0 && !(typeof maxDelta === 'number' && Number.isFinite(maxDelta) && maxDelta > 0 && Math.abs(aiResult.final_score - engineScore) > maxDelta)) {
+    finalScore = Math.min(100, Math.max(0, Math.round(updatedCriteria.reduce((s, c) => s + (Number(c.earned_marks) || 0), 0) * 100) / 100));
+  }
+
+  return {
+    finalScore,
+    engineScore,
+    aiAdjustment: Math.round((finalScore - engineScore) * 100) / 100,
+    arbitrationAdjustments: Array.isArray(aiResult.arbitration_adjustments) ? aiResult.arbitration_adjustments : [],
+    flaggedForReview,
+    criteriaResults: updatedCriteria,
+  };
+}
+
 export function computeSqlFinalScore({ deterministicScore = 0, pedagogicalScore = 0, hasTestResults = false, policyBlocked = false }) {
   if (policyBlocked) {
     return 0;
   }
-  if (deterministicScore > 0) {
-    // Verified ground truth score computed deterministically by the execution engine.
-    // 100% reproducible and immune to LLM hallucination or temperature variance across re-evaluations.
-    return Math.max(0, Math.min(100, Math.round(deterministicScore)));
+  if (deterministicScore === null || deterministicScore === undefined) {
+    return null;
   }
-  // When database execution fails completely due to syntax errors (deterministicScore == 0),
-  // but the student demonstrated genuine effort and correct structure without security violations:
-  if (pedagogicalScore > 0) {
-    // Award partial credit for demonstrated intent/structure, capped at 70% to reflect syntax execution failure
-    return Math.max(0, Math.min(70, Math.round(pedagogicalScore)));
+  if (deterministicScore > 0) {
+    return Math.max(0, Math.min(100, Math.round(deterministicScore * 100) / 100));
   }
   return 0;
 }
@@ -148,12 +229,51 @@ export async function evaluateSqlSubmission(jobData, jobId) {
       });
     } catch (ingestErr) {
       logger.warn(`[SqlEvaluator] Failed to ingest student SQL for Job ${jobId}: ${ingestErr.message}`);
+      if (String(ingestErr.message || '').startsWith('NOT_EVALUABLE:')) {
+        const cleanMsg = String(ingestErr.message).replace(/^NOT_EVALUABLE:\s*/, '');
+        return {
+          contract_version: '2.0',
+          score: null,
+          feedback: {
+            summary: cleanMsg,
+            strengths: [],
+            issues: [cleanMsg],
+            breakdown: []
+          },
+          rubricFeedback: null,
+          criteria_results: [],
+          rubric_breakdown: {},
+          test_results: [],
+          ast_analysis: {},
+          execution_metrics: {},
+          evaluation_status: 'NOT_EVALUABLE',
+          durationMs: Date.now() - startTime
+        };
+      }
       throw ingestErr;
     }
 
     if (!studentSql || studentSql.trim().length === 0) {
       logger.warn(`[SqlEvaluator] No SQL content found for Job ${jobId}`);
-      throw new Error('No SQL content was found in the submission. Please submit your SQL query or file and try again.');
+      const emptyMsg = 'Your assignment submission is empty — no executable SQL statements were found. Please upload a valid .sql file or paste your SQL queries and re-submit.';
+      return {
+        contract_version: '2.0',
+        score: 0,
+        feedback: {
+          summary: emptyMsg,
+          strengths: [],
+          issues: [emptyMsg],
+          breakdown: []
+        },
+        rubricFeedback: null,
+        criteria_results: [],
+        rubric_breakdown: {},
+        test_results: [],
+        ast_analysis: { validSyntax: false, statementTypes: [] },
+        execution_metrics: {},
+        evaluation_status: 'NOT_EVALUABLE',
+        durationMs: Date.now() - startTime
+      };
     }
 
     // ── Phase 2: Build engine payload ───────────────────────────────────
@@ -185,7 +305,7 @@ export async function evaluateSqlSubmission(jobData, jobId) {
     // Database connections are closed inside the engine BEFORE returning.
     let engineResult;
     try {
-      engineResult = await runPythonEngine(enginePayload, 30000);
+      engineResult = await runPythonEngine(enginePayload, 60000);
     } catch (engineErr) {
       logger.error(`[SqlEvaluator] Engine error for Job ${jobId}: ${engineErr.message}`);
 
@@ -218,83 +338,96 @@ export async function evaluateSqlSubmission(jobData, jobId) {
       };
     }
 
-    // ── Phase 4: Generate AI feedback & Pedagogical Score ─────────────
-    // Database connections are already closed by the Python engine.
-    // Wrap with a 40-second timeout race with DeepSeek retry backoff
-    let feedback;
-    try {
-      const aiTimeout = new Promise((resolve) => setTimeout(() => resolve(null), 25000));
-      const aiResult = await Promise.race([generateSqlFeedback(engineResult, rubric, assignmentInstructions), aiTimeout]);
-      feedback = aiResult || await generateSqlFeedback({ ...engineResult, skipAi: true }, rubric, assignmentInstructions);
-    } catch (fbErr) {
-      logger.warn(`[SqlEvaluator] Feedback generation failed, falling back to deterministic: ${fbErr.message}`);
-      feedback = {
-        summary: `SQL evaluated with a score of ${engineResult.deterministicScore ?? 0}/100.`,
-        strengths: (engineResult.testResults || []).filter((t) => t.passed).map((t) => `${t.name}: Passed`),
-        issues: (engineResult.testResults || []).filter((t) => !t.passed).map((t) => `${t.name}: ${t.reason}`),
-        breakdown: [],
-        pedagogicalScore: engineResult.deterministicScore ?? 0
+    if (engineResult.status === 'EVALUATION_ERROR') {
+      return {
+        contract_version: '2.0',
+        score: null,
+        feedback: {
+          summary: engineResult.error || 'Evaluation configuration error: missing reference configuration.',
+          strengths: [],
+          issues: (engineResult.testResults || []).map((t) => t.reason).filter(Boolean),
+          breakdown: []
+        },
+        rubricFeedback: null,
+        rubric_breakdown: engineResult.rubricBreakdown || {},
+        test_results: engineResult.testResults || [],
+        ast_analysis: engineResult.astAnalysis || {},
+        execution_metrics: engineResult.executionMetrics || {},
+        evaluation_status: 'EVALUATION_ERROR',
+        durationMs: Date.now() - startTime
       };
     }
 
-    const durationMs = Date.now() - startTime;
-    const deterministicScore = engineResult.deterministicScore ?? 0;
-    const pedagogicalScore = typeof feedback?.pedagogicalScore === 'number'
-      ? feedback.pedagogicalScore
-      : deterministicScore;
+    // ── Phase 4: Criterion-First Deterministic Draft Scoring ────────────
+    const contractResult = evaluateScoringContract(rubric, engineResult);
+    const deterministicScore = contractResult.final_score ?? 0;
 
-    const hasTestResults = Array.isArray(engineResult.testResults) && engineResult.testResults.length > 0;
-    let finalScore = computeSqlFinalScore({
-      deterministicScore,
-      pedagogicalScore,
-      hasTestResults,
-      policyBlocked: Boolean(engineResult.policyBlocked)
-    });
+    // ── Phase 5: Top AI SQL Teacher Arbitration & Evidence-First Feedback ─
+    const isAiArbitrationEnabled = process.env.SQL_AI_ARBITRATION_ENABLED !== 'false';
+    const maxDeltaEnv = process.env.SQL_AI_ARBITRATION_MAX_DELTA ? Number(process.env.SQL_AI_ARBITRATION_MAX_DELTA) : null;
+    const forbiddenList = engineResult?.astAnalysis?.forbiddenDetected || engineResult?.astAnalysis?.forbidden_detected || [];
+    const policyBlocked = forbiddenList.some((f) =>
+      f.includes('FORBIDDEN_IDENTIFIER') || f.includes('FORBIDDEN_TOKEN') || f.includes('PAYLOAD_TOO_LARGE')
+    );
 
-    // MATHEMATICAL CONSISTENCY GUARANTEE:
-    // Ensure that sum(feedback.breakdown[i].awarded) ALWAYS matches finalScore exactly!
-    if (Array.isArray(feedback?.breakdown) && feedback.breakdown.length > 0) {
-      const breakdownSum = feedback.breakdown.reduce((sum, b) => sum + (Number(b.awarded) || 0), 0);
-      if (breakdownSum !== finalScore) {
-        let diff = finalScore - breakdownSum;
-        for (const item of feedback.breakdown) {
-          if (diff === 0) break;
-          const max = typeof item.max === 'number' ? item.max : 20;
-          const current = Number(item.awarded) || 0;
-          if (diff > 0) {
-            const add = Math.min(diff, max - current);
-            item.awarded = current + add;
-            diff -= add;
-          } else if (diff < 0) {
-            const sub = Math.min(-diff, current);
-            item.awarded = current - sub;
-            diff += sub;
-          }
-        }
-        // If there's still a rounding discrepancy, adjust the last criterion
-        if (diff !== 0 && feedback.breakdown.length > 0) {
-          const last = feedback.breakdown[feedback.breakdown.length - 1];
-          last.awarded = Math.max(0, (Number(last.awarded) || 0) + diff);
-        }
-      }
+    let feedback;
+    let aiResult = null;
+    try {
+      const aiTimeoutMs = Number(process.env.SQL_AI_TIMEOUT_MS) || 45000;
+      const aiTimeout = new Promise((resolve) => setTimeout(() => resolve(null), aiTimeoutMs));
+      const enrichedEngine = {
+        ...engineResult,
+        deterministicScore,
+        criteriaResults: contractResult.criteria_results,
+        skipArbitration: !isAiArbitrationEnabled || policyBlocked,
+      };
+      aiResult = await Promise.race([generateSqlFeedback(enrichedEngine, rubric, assignmentInstructions), aiTimeout]);
+      feedback = aiResult || await generateSqlFeedback({ ...enrichedEngine, skipAi: true }, rubric, assignmentInstructions);
+    } catch (fbErr) {
+      logger.warn(`[SqlEvaluator] Feedback generation failed, falling back to deterministic: ${fbErr.message}`);
+      feedback = {
+        summary: `SQL evaluated with a score of ${deterministicScore}/100.`,
+        strengths: (engineResult.testResults || []).filter((t) => t.passed).map((t) => `${t.name}: Passed`),
+        issues: (engineResult.testResults || []).filter((t) => !t.passed).map((t) => `${t.name}: ${t.reason}`),
+        breakdown: contractResult.criteria_results.map((c) => ({
+          criterion_id: c.criterion_id,
+          item: c.title,
+          awarded: c.earned_marks,
+          max: c.max_marks,
+          reason: c.deduction_reasons[0] || c.evidence[0] || 'Evaluated deterministically.',
+        })),
+      };
     }
 
-    logger.info(`[SqlEvaluator] Completed Job ${jobId} in ${durationMs}ms with verified final score: ${finalScore} (Deterministic: ${deterministicScore}, Pedagogical: ${pedagogicalScore})`);
+    const arbitration = applySqlAiArbitration({
+      contractResult,
+      aiResult,
+      policyBlocked,
+      arbitrationEnabled: isAiArbitrationEnabled,
+      maxDelta: maxDeltaEnv,
+    });
+    const finalScore = arbitration.finalScore;
 
-    // ── Phase 5: Return unified result for BullMQ persistence ───────────
-    // This object becomes job.returnvalue in Redis.
-    // async-lms syncEvaluationStatus reads:
-    //   marks = finalData?.score ?? finalData?.marks ?? 0
-    //   feedback = finalData?.rubricFeedback || finalData?.feedback
+    const engineConfig = resolveSqlEngineConfig(manifest);
+    const durationMs = Date.now() - startTime;
+
+    logger.info(`[SqlEvaluator] Completed Job ${jobId} engine=${engineConfig.engineVersion} status=${contractResult.evaluation_status} score=${finalScore} (draft=${arbitration.engineScore}, ai_adj=${arbitration.aiAdjustment}) durationMs=${durationMs}`);
+
     return {
+      contract_version: engineConfig.rollbackActive ? '1.0-legacy' : '2.0',
       score: finalScore,
+      engine_score: arbitration.engineScore,
+      ai_adjustment: arbitration.aiAdjustment,
+      arbitration_adjustments: arbitration.arbitrationAdjustments,
+      flagged_for_review: arbitration.flaggedForReview,
       feedback,
       rubricFeedback: feedback,
+      criteria_results: arbitration.criteriaResults,
       rubric_breakdown: engineResult.rubricBreakdown || {},
       test_results: engineResult.testResults || [],
       ast_analysis: engineResult.astAnalysis || {},
-      execution_metrics: engineResult.executionMetrics || {},
-      evaluation_status: 'COMPLETED',
+      execution_metrics: { ...(engineResult.executionMetrics || {}), engineConfig },
+      evaluation_status: contractResult.evaluation_status,
       durationMs
     };
   } finally {

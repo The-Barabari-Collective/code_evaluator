@@ -16,12 +16,14 @@ import logging
 from typing import Dict, Any, List, Tuple, Optional
 
 from ast_guard import validate_sql_ast
+from capability_registry import build_evaluation_plan
 from comparator import compare_query_results
 from db_executor import SandboxedSqlRunner, ExecutionWatchdog
 from routine_runner import evaluate_routine_test_case
 from trigger_runner import evaluate_trigger_test_case
 from concurrency_runner import evaluate_transaction_test_case, evaluate_dcl_test_case
 from schema_differ import (
+    extract_expected_tables,
     normalize_student_ddl,
     compute_name_similarity,
     sanitize_and_split_student_sql,
@@ -111,9 +113,7 @@ def check_ast_concept_match(cand_sql: str, ref_query: str) -> Tuple[bool, float,
         reasons.append("JOIN")
 
     desc = ", ".join(reasons) if reasons else "required SQL clauses"
-    score_factor = 0.85 if 'SELECT *' in cand_upper else 0.90
-
-    return True, score_factor, f"Query logic correctly demonstrates {desc} on student dataset."
+    return True, 1.0, f"Query logic correctly demonstrates {desc} on student dataset."
 
 
 def try_auto_repair_query(
@@ -181,6 +181,70 @@ def try_auto_repair_query(
     return None, None, False, 0.0, ""
 
 
+def _strip_leading_comments(s: str) -> str:
+    """Strips leading SQL line/block comments to detect statement keyword without losing @question tags."""
+    return re.sub(r'^(?:\s*(?:--[^\r\n]*\r?\n?|/\*[\s\S]*?\*/))+', '', s or '').lstrip()
+
+
+def _scope_catalog_query(q: str) -> str:
+    """Ensures information_schema / pg_indexes queries stay isolated to current_schema()."""
+    if not q:
+        return q
+    ql = q.lower()
+    if 'pg_indexes' in ql:
+        q = re.sub(r"\bschemaname\s*=\s*'public'", "schemaname = current_schema()", q, flags=re.I)
+        if not re.search(r'\b(?:schemaname|current_schema)\b', q, re.I):
+            if re.search(r'\bWHERE\b', q, re.I):
+                return re.sub(r'\bWHERE\b', 'WHERE schemaname = current_schema() AND', q, count=1, flags=re.I)
+            m = re.search(r'\b(ORDER\s+BY|GROUP\s+BY|LIMIT)\b|;', q, re.I)
+            return (q[:m.start()] + ' WHERE schemaname = current_schema() ' + q[m.start():]) if m else (q + ' WHERE schemaname = current_schema()')
+        return q
+    if 'information_schema.' not in ql:
+        return q
+    q = re.sub(r"\b(table_schema|constraint_schema)\s*=\s*'public'", r"\1 = current_schema()", q, flags=re.I)
+    if re.search(r'\b(?:table_schema|constraint_schema|current_schema)\b', q, re.I):
+        return q
+    if re.search(r'\bWHERE\b', q, re.I):
+        return re.sub(r'\bWHERE\b', 'WHERE table_schema = current_schema() AND', q, count=1, flags=re.I)
+    m = re.search(r'\b(ORDER\s+BY|GROUP\s+BY|LIMIT)\b|;', q, re.I)
+    if m:
+        return q[:m.start()] + ' WHERE table_schema = current_schema() ' + q[m.start():]
+    return q + ' WHERE table_schema = current_schema()'
+
+
+def _skip_create_database_statements(sql_text: str, notices: Optional[List[str]] = None) -> str:
+    """Comments out CREATE DATABASE statements so scripts run cleanly inside the isolated schema."""
+    if not sql_text or not re.search(r'(?im)^\s*CREATE\s+DATABASE\b', sql_text):
+        return sql_text
+    cleaned = re.sub(
+        r'(?im)^\s*CREATE\s+DATABASE\b[^;]*;?',
+        lambda m: f"-- [sandbox-skipped] {m.group(0).strip()}",
+        sql_text,
+    )
+    if notices is not None:
+        msg = "Skipped CREATE DATABASE statement (sandbox executes in an isolated schema)."
+        if msg not in notices:
+            notices.append(msg)
+    return cleaned
+
+
+def _clause_affinity(cand_sql: str, ref_query: str, cand_cols: List[str], expected_cols: List[str]) -> int:
+    """Tie-breaker when candidates have equal score_factor: picks the closest SQL structure."""
+    c_up = (cand_sql or "").upper()
+    r_up = (ref_query or "").upper()
+    score = 0
+    for kw in ("GROUP BY", "HAVING", "ORDER BY", "LIMIT", "WHERE", "DISTINCT", "JOIN"):
+        in_c = kw in c_up
+        in_r = kw in r_up
+        if in_c and in_r:
+            score += 3
+        elif in_c != in_r:
+            score -= 1
+    if expected_cols and len(cand_cols) == len(expected_cols):
+        score += 2
+    return score
+
+
 def _evaluate_candidates(
     runner: SandboxedSqlRunner,
     cand_queries: List[str],
@@ -193,11 +257,13 @@ def _evaluate_candidates(
     question_tag: Optional[str] = None,
     allow_extra_columns: Optional[bool] = None,
     projection_policy: str = "flexible",
-    extra_column_penalty: float = 0.15
+    extra_column_penalty: float = 0.15,
+    selection_policy: str = "best_match"
 ) -> Tuple[Dict[str, Any], List[Any], List[str], float, bool, str]:
-    """Evaluate candidate student SELECT/WITH queries and return the best comparison result."""
+    """Evaluate candidate student SELECT/WITH queries using deterministic unit selection."""
     best_comp_res = None
     best_score_factor = -1.0
+    best_affinity = -999
     best_actual_rows: List[Any] = []
     best_actual_cols: List[str] = []
     best_actual_time = 0.0
@@ -205,7 +271,7 @@ def _evaluate_candidates(
     best_err = None
     best_deduction = ""
 
-    # Filter candidates if explicit question anchors exist (e.g. -- @question Q1 or -- Question 1:)
+    # Deterministic submission-unit selection
     filtered_candidates = cand_queries
     if question_tag:
         clean_tag = question_tag.strip().lower()
@@ -216,6 +282,19 @@ def _evaluate_candidates(
         ]
         if tagged:
             filtered_candidates = tagged
+        elif selection_policy == "tagged_only":
+            return (
+                {"passed": False, "score_factor": 0.0, "reason": f"Missing required -- @question {question_tag} tag.", "missing_rows": [], "extra_rows": [], "column_mismatch": False},
+                [], [], 0.0, False, ""
+            )
+
+    if selection_policy == "single_statement" and len(filtered_candidates) > 1:
+        return (
+            {"passed": False, "score_factor": 0.0, "reason": f"Ambiguous submission: expected 1 statement, found {len(filtered_candidates)}.", "missing_rows": [], "extra_rows": [], "column_mismatch": False},
+            [], [], 0.0, False, ""
+        )
+    if selection_policy == "ordered_script" and len(filtered_candidates) > 1:
+        filtered_candidates = [filtered_candidates[-1]]
 
     for cand_sql in filtered_candidates:
         try:
@@ -238,15 +317,21 @@ def _evaluate_candidates(
                 has_overflow=c_overflow
             )
 
-            # Strict correctness: AST analysis confirms required syntax when rows pass, but never passes wrong data rows
             if c_comp['passed']:
                 matched, ast_factor, explanation = check_ast_concept_match(cand_sql, ref_query)
-                if not matched and 'ORDER BY' in ref_query.upper() and 'ORDER BY' not in cand_sql.upper():
-                    c_comp['score_factor'] = round(c_comp['score_factor'] * 0.85, 2)
-                    c_comp['reason'] += " (Deduction: missing required ORDER BY clause)."
+                if not matched and enforce_order and 'ORDER BY' in ref_query.upper() and 'ORDER BY' not in cand_sql.upper():
+                    c_comp['passed'] = False
+                    c_comp['score_factor'] = 0.0
+                    c_comp['reason'] += " (Missing required ORDER BY clause)."
 
-            if c_comp['score_factor'] > best_score_factor:
+            affinity = _clause_affinity(cand_sql, ref_query, c_cols, expected_cols)
+            if c_comp['score_factor'] > best_score_factor or (
+                c_comp['score_factor'] == best_score_factor and affinity > best_affinity
+            ):
                 best_score_factor = c_comp['score_factor']
+                best_affinity = affinity
+                if not c_comp.get('passed') and isinstance(c_comp.get('mismatch_details'), dict):
+                    c_comp['mismatch_details']['evaluatedQuery'] = cand_sql.strip()
                 best_comp_res = c_comp
                 best_actual_rows = c_rows
                 best_actual_cols = c_cols
@@ -277,7 +362,7 @@ def _evaluate_candidates(
                     has_overflow=r_overflow
                 )
                 if r_comp['passed']:
-                    adj_factor = round(r_comp['score_factor'] * 0.90, 2)
+                    adj_factor = r_comp['score_factor']
                 else:
                     adj_factor = 0.0
 
@@ -359,8 +444,9 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
     alias_map = {}
     normalization_notices = []
     if mode == 'script':
-        # Compute alias mapping for partial credit diagnosis, but NEVER silently mutate student SQL!
-        _, alias_map, normalization_notices = normalize_student_ddl(student_sql, manifest)
+        normalized_student_sql, alias_map, normalization_notices = normalize_student_ddl(student_sql, manifest)
+        if alias_map and normalized_student_sql:
+            student_sql = normalized_student_sql
 
     test_cases = manifest.get('testCases', [])
     # If no testCases array provided, synthesize a default test case from top-level manifest
@@ -374,6 +460,26 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
             'enforceOrder': manifest.get('enforceOrder', False),
             'enforceColumnNames': manifest.get('enforceColumnNames', False)
         }]
+
+    plan = build_evaluation_plan({**manifest, 'testCases': test_cases})
+    if not plan['valid']:
+        return {
+            'status': 'EVALUATION_ERROR',
+            'deterministicScore': None,
+            'policyBlocked': False,
+            'astAnalysis': {},
+            'testResults': [],
+            'rubricBreakdown': {},
+            'executionMetrics': {'executionTimeMs': 0, 'testCount': 0, 'plan': plan},
+            'rawStudentSql': raw_student_sql,
+            'prunedStudentSql': pruned_sql_for_llm,
+            'preparseDiagnostics': preparse_diagnostics,
+            'normalizationNotices': normalization_notices,
+            'scriptErrors': [],
+            'error': '; '.join(plan['errors'])
+        }
+    if len(plan['ordered_test_indices']) == len(test_cases):
+        test_cases = [test_cases[i] for i in plan['ordered_test_indices']]
 
     # ── Step 1: AST Guard & Policy Inspection ─────────────────────────
     ast_res = validate_sql_ast(
@@ -436,18 +542,56 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not has_custom_tc_setup:
         try:
             with SandboxedSqlRunner(job_id=f"{job_id}_main") as runner:
-                with ExecutionWatchdog(runner, deadline_seconds=15.0):
-                    runner.load_fixture(global_setup)
+                setup_tables = set(re.findall(r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[a-zA-Z0-9_"]+\.)?"?([a-zA-Z0-9_]+)"?', global_setup, re.I))
+                student_tables = set(re.findall(r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[a-zA-Z0-9_"]+\.)?"?([a-zA-Z0-9_]+)"?', student_sql, re.I))
+                ref_script_src = manifest.get('referenceScript') or manifest.get('referenceSql') or manifest.get('referenceDdl') or ''
+                ref_tables = set(re.findall(r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[a-zA-Z0-9_"]+\.)?"?([a-zA-Z0-9_]+)"?', ref_script_src, re.I))
+                student_redeclares_setup = mode == 'script' and bool(setup_tables & student_tables)
+                student_custom_ref_dataset = mode == 'script' and not global_setup.strip() and bool(ref_tables & student_tables)
+
+                expected_tbls = set(extract_expected_tables(manifest)) | ref_tables
+                submitted_tbls = {
+                    t.lower() for s_pref, t in re.findall(
+                        r'\b(?:FROM|JOIN|INTO|TABLE|UPDATE)\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:([a-zA-Z0-9_"]+)\.)?"?([a-zA-Z_][a-zA-Z0-9_]*)"?',
+                        raw_student_sql,
+                        re.I
+                    )
+                    if s_pref.lower().strip('"') not in ('information_schema', 'pg_catalog')
+                    and t.lower() not in ('information_schema', 'pg_catalog', 'pg_indexes', 'dual', 'exists', 'not', 'select', 'create', 'database', 'schema', 'table')
+                }
+                if expected_tbls and submitted_tbls and not (expected_tbls & submitted_tbls) and not alias_map:
+                    normalization_notices.append(
+                        f"Wrong assignment or table mismatch: you submitted tables {sorted(submitted_tbls)}, but this assignment expects {sorted(expected_tbls)}."
+                    )
+                has_schema_ddl_tests = any(
+                    tc.get('validationType') == 'schema_ddl'
+                    or tc.get('assertionType') == 'schema_definition'
+                    or 'information_schema.' in (tc.get('referenceQuery') or '').lower()
+                    or 'pg_indexes' in (tc.get('referenceQuery') or '').lower()
+                    for tc in test_cases
+                )
+                if not student_redeclares_setup:
+                    fixture_to_load = global_setup
+                    if not fixture_to_load.strip() and not student_tables and not has_schema_ddl_tests and ref_script_src.strip():
+                        from schema_differ import split_sql_statements
+                        fixture_to_load = "\n".join(
+                            s.rstrip(";") + ";" for s in split_sql_statements(ref_script_src)
+                            if re.match(r"^\s*(?:CREATE|INSERT)\b", s, re.I)
+                        )
+                    if fixture_to_load.strip():
+                        with ExecutionWatchdog(runner, deadline_seconds=15.0):
+                            runner.load_fixture(fixture_to_load)
 
                 ref_runner = None
                 from schema_differ import split_sql_statements
                 stmts = split_sql_statements(student_sql)
-                cand_queries = [s.strip() for s in stmts if re.match(r'^\s*(SELECT|WITH)\b', s, re.I)]
-                scratchpad = [s.strip() for s in stmts if not re.match(r'^\s*(SELECT|WITH)\b', s, re.I)]
+                cand_queries = [s.strip() for s in stmts if re.match(r'^(SELECT|WITH)\b', _strip_leading_comments(s), re.I)]
+                scratchpad = [s.strip() for s in stmts if not re.match(r'^(SELECT|WITH)\b', _strip_leading_comments(s), re.I)]
                 scratchpad_loaded = False
 
                 if mode == 'script':
-                    script_time = runner.execute_script(student_sql, preserve_create=True)
+                    exec_student_sql = _skip_create_database_statements(student_sql, normalization_notices)
+                    script_time = runner.execute_script(exec_student_sql, preserve_create=True, is_student=True)
                     total_exec_time += script_time
                     script_errors.extend(runner.last_script_errors)
 
@@ -489,6 +633,7 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                             ref_query = test_cases[idx - 1].get('referenceQuery') or manifest.get('referenceQuery', '')
                         elif not ref_query:
                             ref_query = manifest.get('referenceQuery', '')
+                        ref_query = _scope_catalog_query(ref_query)
                         enforce_order = tc.get('enforceOrder', False)
                         enforce_col_names = tc.get('enforceColumnNames', False)
                         max_rows = tc.get('maxRows', 5000)
@@ -586,9 +731,44 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                                     actual_rows, actual_cols, actual_overflow, actual_time = [], [], False, 0.0
 
                                 # If actual_rows is empty for catalog query, check runtime fuzzy table match
-                                is_catalog_query = any(k in (ref_query or '').lower() for k in ['information_schema', 'pg_catalog', 'current_schema()'])
+                                is_catalog_query = any(k in (ref_query or '').lower() for k in ['information_schema', 'pg_catalog', 'pg_indexes', 'pg_views', 'pg_tables', 'current_schema()'])
                                 typo_matched = False
                                 matched_table_name = None
+
+                                if is_catalog_query and len(actual_rows) == 0:
+                                    try:
+                                        # Case-insensitive fallback for double-quoted uppercase identifiers (e.g. "CORPORATE_STORES")
+                                        ci_query = re.sub(
+                                            r"(\b(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?table_name)\s*=\s*'([^']+)'",
+                                            lambda m: f"LOWER({m.group(1)}) = '{m.group(2).lower()}'",
+                                            ref_query,
+                                            flags=re.I
+                                        )
+                                        ci_query = re.sub(
+                                            r"(\b(?:[a-zA-Z_][a-zA-Z0-9_]*\.)?table_name)\s+IN\s*\(([^)]+)\)",
+                                            lambda m: f"LOWER({m.group(1)}) IN ({m.group(2).lower()})",
+                                            ci_query,
+                                            flags=re.I
+                                        )
+                                        if ci_query != ref_query:
+                                            ci_rows, ci_cols, ci_overflow, _ = runner.execute_query(
+                                                sql_query=ci_query,
+                                                max_rows=max_rows,
+                                                is_student=False
+                                            )
+                                            if len(ci_rows) > 0:
+                                                id_cols = {
+                                                    i for i, col in enumerate(ci_cols)
+                                                    if col.lower() in ('table_name', 'column_name', 'foreign_table', 'foreign_column', 'referenced_table', 'referenced_column', 'constraint_name')
+                                                }
+                                                actual_rows = [
+                                                    tuple(c.lower() if (i in id_cols and isinstance(c, str)) else c for i, c in enumerate(row))
+                                                    for row in ci_rows
+                                                ]
+                                                actual_cols = ci_cols
+                                                actual_overflow = ci_overflow
+                                    except Exception as ci_err:
+                                        logger.warning(f"Case-insensitive catalog lookup failed: {ci_err}")
 
                                 if is_catalog_query and len(actual_rows) == 0:
                                     try:
@@ -625,7 +805,15 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                                     except Exception as cat_err:
                                         logger.warning(f"Runtime fuzzy catalog lookup failed: {cat_err}")
 
-                                if ref_runner:
+                                has_student_inserts = bool(re.search(r'\bINSERT\s+INTO\b', student_sql, re.I))
+                                if (
+                                    (student_redeclares_setup or (student_custom_ref_dataset and not runner.last_script_errors and len(actual_rows) > 0))
+                                    and has_student_inserts
+                                    and ref_exec_err is None
+                                    and not is_catalog_query
+                                ):
+                                    expected_rows, expected_cols = actual_rows, actual_cols
+                                elif ref_runner:
                                     expected_rows, expected_cols, _, _ = ref_runner.execute_query(
                                         sql_query=ref_query,
                                         max_rows=max_rows,
@@ -635,13 +823,27 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                                     expected_rows = tc.get('expectedRows')
                                     expected_cols = tc.get('expectedColumns')
 
-                                if expected_rows is None:
+                                if is_catalog_query and 'pg_indexes' in (ref_query or '').lower():
+                                    _strip_slot = lambda rows: [
+                                        tuple(re.sub(r'\beval_slot_\d+_\d+_[a-zA-Z0-9_]+\.', '', c) if isinstance(c, str) else c for c in row)
+                                        for row in (rows or [])
+                                    ]
+                                    actual_rows = _strip_slot(actual_rows)
+                                    if expected_rows is not None:
+                                        expected_rows = _strip_slot(expected_rows)
+
+                                if expected_rows is None or (is_catalog_query and len(expected_rows) == 0 and len(actual_rows) > 0):
                                     if is_catalog_query:
-                                        if len(actual_rows) > 0:
+                                        is_falsy_scalar_catalog = (
+                                            len(actual_rows) == 1
+                                            and len(actual_rows[0]) == 1
+                                            and actual_rows[0][0] in (False, 0, 'false', 'f', None)
+                                        )
+                                        if len(actual_rows) > 0 and not is_falsy_scalar_catalog:
                                             expected_rows = actual_rows
                                             expected_cols = actual_cols
                                         else:
-                                            expected_rows = [['<expected_schema_objects_not_found>']]
+                                            expected_rows = [[True]] if (is_falsy_scalar_catalog and isinstance(actual_rows[0][0], bool)) else [['<expected_schema_objects_not_found>']]
                                             expected_cols = actual_cols or ['status']
                                     elif ref_exec_err is not None:
                                         expected_rows = []
@@ -655,6 +857,18 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                                 proj_policy = tc.get('projectionPolicy', manifest.get('projectionPolicy', 'flexible'))
                                 extra_col_pen = tc.get('extraColumnPenalty', manifest.get('extraColumnPenalty', 0.15))
 
+                                is_ddl_smoke_check = (
+                                    tc.get('validationType') == 'schema_ddl'
+                                    or bool(re.match(r'^SELECT\s+1(?:\s+AS\s+[a-zA-Z_][a-zA-Z0-9_]*)?$', ref_query.strip().rstrip(';'), re.I))
+                                )
+                                is_state_check = (
+                                    tc.get('assertionType') == 'database_state'
+                                    or tc.get('validationType') == 'db_state'
+                                    or any(kw in test_name.lower() for kw in ('data insertion', 'dml record', 'table record', 'database state', 'seed record'))
+                                )
+                                if expected_rows is None and re.match(r'^SELECT\s+1(?:\s+AS\s+[a-zA-Z_][a-zA-Z0-9_]*)?$', ref_query.strip().rstrip(';'), re.I) and actual_rows:
+                                    expected_rows = actual_rows
+                                    expected_cols = actual_cols
                                 if not is_catalog_query and expected_rows is None:
                                     comp_res = {
                                         'passed': False,
@@ -665,7 +879,7 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                                         'mismatch_details': {'error': 'EVALUATION_CONFIGURATION_ERROR'}
                                     }
                                     cand_deduction = ""
-                                elif not is_catalog_query and cand_queries:
+                                elif not is_catalog_query and not is_ddl_smoke_check and not is_state_check and cand_queries:
                                     comp_res, actual_rows, actual_cols, cand_time, actual_overflow, cand_deduction = _evaluate_candidates(
                                         runner=runner,
                                         cand_queries=cand_queries,
@@ -681,6 +895,25 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                                         extra_column_penalty=extra_col_pen
                                     )
                                     total_exec_time += cand_time
+                                elif (
+                                    not is_catalog_query
+                                    and not is_ddl_smoke_check
+                                    and tc.get('assertionType') != 'database_state'
+                                    and tc.get('validationType') != 'db_state'
+                                    and not cand_queries
+                                    and global_setup.strip()
+                                    and not student_redeclares_setup
+                                    and not re.search(r'(?:^|;)\s*(?:INSERT\s+INTO|DELETE\s+FROM|UPDATE\s+[a-zA-Z0-9_."]+\s+SET|MERGE\s+INTO)\b', student_sql, re.I)
+                                ):
+                                    comp_res = {
+                                        'passed': False,
+                                        'score_factor': 0.0,
+                                        'reason': 'No SELECT query submitted for this test case.',
+                                        'actual_count': 0,
+                                        'expected_count': len(expected_rows or []),
+                                        'mismatch_details': {'error': 'MISSING_SELECT_QUERY'}
+                                    }
+                                    cand_deduction = ""
                                 elif ref_exec_err is not None:
                                     comp_res = {
                                         'passed': False,
@@ -738,13 +971,10 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
 
                                     for tbl_name, info in alias_map.items():
                                         if tbl_name in ref_query.lower() or info['canonical'] in ref_query.lower():
-                                            has_naming_deduction = True
-                                            score_factor = max(0.85, score_factor * 0.90)  # 10% naming deduction
-                                            cand_deduction += f" (Note: Table defined as '{info['original']}', matched to '{info['canonical']}')"
+                                            cand_deduction += f" (Mapped table '{info['original']}' -> '{info['canonical']}')"
                                             break
-                                    if typo_matched and not has_naming_deduction:
-                                        score_factor = max(0.80, score_factor * 0.85)
-                                        cand_deduction += f" (Note: Table '{matched_table_name}' matched target with partial credit)"
+                                    if typo_matched:
+                                        cand_deduction += f" (Matched table '{matched_table_name}')"
 
                                     deduction_reason = cand_deduction
 
@@ -882,7 +1112,7 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                     'actualRowCount': 0,
                     'expectedRowCount': 0,
                     'executionTimeMs': 0,
-                    'mismatchDetails': None
+                    'mismatchDetails': {'error': 'EVALUATION_INFRA_ERROR'}
                 })
     else:
         # Standard isolated per-test sandbox runner (for query_only mode or custom tc setup)
@@ -908,9 +1138,10 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
 
                     if mode == 'script':
                         from schema_differ import split_sql_statements
-                        stmts = split_sql_statements(student_sql)
+                        exec_student_sql = _skip_create_database_statements(student_sql, normalization_notices)
+                        stmts = split_sql_statements(exec_student_sql)
                         cand_queries = [s.strip() for s in stmts if re.match(r'^\s*(SELECT|WITH)\b', s, re.I)]
-                        runner.execute_script(student_sql, preserve_create=True)
+                        runner.execute_script(exec_student_sql, preserve_create=True, is_student=True)
                         script_errors.extend(runner.last_script_errors)
 
                     # Phase 2: Stored Functions & Procedures
@@ -1018,7 +1249,7 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                         expected_rows = tc.get('expectedRows')
                         expected_cols = tc.get('expectedColumns')
 
-                    is_catalog_query = any(k in (ref_query or '').lower() for k in ['information_schema', 'pg_catalog', 'current_schema()'])
+                    is_catalog_query = any(k in (ref_query or '').lower() for k in ['information_schema', 'pg_catalog', 'pg_indexes', 'pg_views', 'pg_tables', 'current_schema()'])
                     if expected_rows is None:
                         if is_catalog_query:
                             if len(actual_rows) > 0:
@@ -1134,8 +1365,17 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
 
                     total_exec_time += actual_time
 
+                    is_ddl_smoke_check = (
+                        tc.get('validationType') == 'schema_ddl'
+                        or bool(re.match(r'^SELECT\s+1(?:\s+AS\s+[a-zA-Z_][a-zA-Z0-9_]*)?$', ref_query.strip().rstrip(';'), re.I))
+                    )
+                    is_state_check = (
+                        tc.get('assertionType') == 'database_state'
+                        or tc.get('validationType') == 'db_state'
+                        or any(kw in test_name.lower() for kw in ('data insertion', 'dml record', 'table record', 'database state', 'seed record'))
+                    )
                     if mode == 'script':
-                        if not is_catalog_query and cand_queries:
+                        if not is_catalog_query and not is_ddl_smoke_check and not is_state_check and cand_queries:
                             comp_res, actual_rows, actual_cols, cand_time, actual_overflow, _ = _evaluate_candidates(
                                 runner=runner,
                                 cand_queries=cand_queries,
@@ -1222,11 +1462,24 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                     'actualRowCount': 0,
                     'expectedRowCount': 0,
                     'executionTimeMs': 0,
-                    'mismatchDetails': None
+                    'mismatchDetails': {'error': 'EVALUATION_INFRA_ERROR'}
                 })
 
-    # Calculate final normalized deterministic score (0 - 100)
-    final_score = round((earned_weight / total_weight) * 100, 2) if total_weight > 0 else 0
+    has_infra_or_config_error = any(
+        isinstance(tr.get('mismatchDetails'), dict) and tr['mismatchDetails'].get('error') in ('EVALUATION_CONFIGURATION_ERROR', 'EVALUATION_INFRA_ERROR')
+        for tr in test_results
+    ) and all(
+        (isinstance(tr.get('mismatchDetails'), dict) and tr['mismatchDetails'].get('error') in ('EVALUATION_CONFIGURATION_ERROR', 'EVALUATION_INFRA_ERROR')) or not tr.get('passed')
+        for tr in test_results
+    )
+
+    # Calculate final normalized deterministic score (0 - 100), or None when config/infra blocks evaluation
+    if has_infra_or_config_error and earned_weight == 0:
+        final_score = None
+        eval_status = 'EVALUATION_ERROR'
+    else:
+        final_score = round((earned_weight / total_weight) * 100, 2) if total_weight > 0 else 0
+        eval_status = 'SUCCESS' if final_score >= 100 else 'PARTIAL'
 
     # Build rubric breakdown
     rubric_breakdown = {}
@@ -1235,7 +1488,7 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
         rubric_breakdown[t_name] = round(rubric_breakdown.get(t_name, 0.0) + tr['score'], 2)
 
     return {
-        'status': 'SUCCESS' if final_score >= 100 else 'PARTIAL',
+        'status': eval_status,
         'deterministicScore': final_score,
         'policyBlocked': False,
         'astAnalysis': ast_res,
@@ -1243,7 +1496,8 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
         'rubricBreakdown': rubric_breakdown,
         'executionMetrics': {
             'executionTimeMs': round(total_exec_time, 2),
-            'testCount': len(test_results)
+            'testCount': len(test_results),
+            'plan': plan
         },
         'rawStudentSql': raw_student_sql,
         'prunedStudentSql': pruned_sql_for_llm,

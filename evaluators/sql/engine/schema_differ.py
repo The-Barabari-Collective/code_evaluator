@@ -13,6 +13,7 @@ from typing import Dict, Any, List, Tuple, Optional, Set
 try:
     import sqlglot
     from sqlglot import exp
+    from sqlglot.tokens import TokenType
     HAS_SQLGLOT = True
 except ImportError:
     HAS_SQLGLOT = False
@@ -62,6 +63,21 @@ def extract_expected_tables(manifest: Dict[str, Any]) -> List[str]:
         # Match tc.table_name = 'xxx'
         for m in re.finditer(r"\btable_name\s*=\s*['\"]([a-zA-Z0-9_]+)['\"]", q, re.I):
             expected.add(m.group(1).lower())
+        # Match FROM / JOIN table references in SELECT reference queries (skip catalog schemas)
+        for m in re.finditer(r"\b(?:FROM|JOIN)\s+(?:([a-zA-Z0-9_\"]+)\.)?[\"`]?([a-zA-Z_][a-zA-Z0-9_]*)[\"`]?", q, re.I):
+            schema_prefix = (m.group(1) or '').lower().strip('"')
+            tbl = m.group(2).lower()
+            if schema_prefix in ('information_schema', 'pg_catalog'):
+                continue
+            if tbl not in ('information_schema', 'pg_catalog', 'pg_indexes', 'pg_views', 'pg_tables', 'dual'):
+                expected.add(tbl)
+
+    # 3. Extract from setupSql / schema / referenceScript CREATE TABLE statements
+    for key in ('setupSql', 'schema', 'referenceScript', 'referenceSql', 'referenceDdl'):
+        sql_blk = manifest.get(key)
+        if isinstance(sql_blk, str) and sql_blk.strip():
+            for t in extract_created_tables(sql_blk):
+                expected.add(t)
 
     return sorted(list(expected))
 
@@ -113,6 +129,10 @@ def compute_name_similarity(name1: str, name2: str) -> float:
     # Singular / plural ending in 's'
     if n1 + 's' == n2 or n2 + 's' == n1:
         return 0.90
+
+    # Domain-prefix variants (e.g. college_students <-> students, school_students <-> students)
+    if len(n1) >= 4 and len(n2) >= 4 and (n1.endswith('_' + n2) or n2.endswith('_' + n1)):
+        return 0.85
 
     # General Levenshtein ratio
     return difflib.SequenceMatcher(None, n1, n2).ratio()
@@ -327,9 +347,31 @@ def rewrite_query_with_schema_mapping(
 def split_sql_statements(sql_text: str) -> List[str]:
     """
     Splits multi-statement SQL script into individual executable statements.
-    Preserves single/double quoted strings (including E'...' escapes), comments,
-    and PostgreSQL dollar-quoted blocks ($$...$$, $tag$...$tag$).
+    Uses sqlglot's PostgreSQL tokenizer when available (preserving exact source
+    substrings, dollar-quoted blocks, quoted identifiers, and strings), falling back
+    to the character-level lexer if tokenization fails.
     """
+    if HAS_SQLGLOT and sql_text:
+        try:
+            tokens = sqlglot.tokenize(sql_text, read="postgres")
+            stmts: List[str] = []
+            stmt_start = 0
+            for tok in tokens:
+                if tok.token_type == TokenType.SEMICOLON:
+                    stmt = sql_text[stmt_start:tok.start].strip()
+                    if stmt:
+                        stmts.append(stmt)
+                    stmt_start = tok.end + 1
+            last_stmt = sql_text[stmt_start:].strip()
+            if last_stmt:
+                if len(last_stmt) <= 3 and not re.search(r'\b(SET|USE|DO)\b', last_stmt, re.I):
+                    pass
+                else:
+                    stmts.append(last_stmt)
+            return stmts
+        except Exception:
+            pass
+
     statements = []
     current: List[str] = []
     in_single_quote = False
@@ -507,7 +549,23 @@ def ensure_terminating_semicolons(sql_text: str) -> str:
         if paren_depth == 0 and not in_block_comment and prev_non_empty_idx != -1 and top_level_pattern.match(stripped):
             prev_line = result[prev_non_empty_idx]
             prev_trimmed = prev_line.strip()
-            if not prev_trimmed.endswith(';') and not clause_continuation_pattern.search(prev_trimmed):
+            is_with_cte_main_body = False
+            if re.match(r'^(?:SELECT|INSERT|UPDATE|DELETE|VALUES)\b', stripped, re.I):
+                stmt_lines = []
+                for k in range(prev_non_empty_idx, -1, -1):
+                    lk = result[k].strip()
+                    if lk.endswith(';'):
+                        break
+                    stmt_lines.append(lk)
+                stmt_text = "\n".join(reversed(stmt_lines))
+                if re.match(r'^\s*WITH\b', stmt_text, re.I) and re.search(r'[),]\s*$', prev_trimmed):
+                    is_with_cte_main_body = True
+                elif re.match(r'^(?:SELECT|VALUES)\b', stripped, re.I) and (
+                    re.match(r'^\s*INSERT\s+INTO\b', stmt_text, re.I)
+                    or re.search(r'\bAS\s*$', prev_trimmed, re.I)
+                ):
+                    is_with_cte_main_body = True
+            if not is_with_cte_main_body and not prev_trimmed.endswith(';') and not clause_continuation_pattern.search(prev_trimmed):
                 result[prev_non_empty_idx] = prev_line + ';'
 
         for ch in stripped:
@@ -562,7 +620,7 @@ def sanitize_and_split_student_sql(raw_sql: str) -> Tuple[List[str], str, List[D
                 'line': idx,
                 'snippet': f";{stray_char}",
                 'type': 'stray_trailing_char',
-                'deduction': 3,
+                'deduction': 0,
                 'advice': f"Line {idx} had a stray character '{stray_char}' immediately after the semicolon. It was cleaned so the query executes properly."
             })
 
@@ -602,7 +660,7 @@ def sanitize_and_split_student_sql(raw_sql: str) -> Tuple[List[str], str, List[D
                 'line': idx,
                 'snippet': stripped,
                 'type': 'uncommented_note',
-                'deduction': 5,
+                'deduction': 0,
                 'advice': f"Line {idx} ('{stripped}') appeared to be an explanatory note without '--' comment markers. It was auto-commented to allow your SQL to run cleanly."
             })
         else:

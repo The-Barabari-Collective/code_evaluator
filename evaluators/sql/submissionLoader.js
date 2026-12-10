@@ -131,7 +131,19 @@ export function ensureTerminatingSemicolons(sqlText) {
     if (parenDepth === 0 && !inBlockComment && prevNonEmptyIdx !== -1 && TOP_LEVEL_STMT.test(trimmed)) {
       const prevLine = result[prevNonEmptyIdx];
       const prevTrimmed = prevLine.trim();
-      if (!prevTrimmed.endsWith(';') && !/\b(UNION(?:\s+ALL)?|INTERSECT|EXCEPT|AND|OR|ON|WHERE|SET|FROM|JOIN)\s*$/i.test(prevTrimmed)) {
+      const isWithCteMainBody = (() => {
+        if (!/^(?:SELECT|INSERT|UPDATE|DELETE|VALUES)\b/i.test(trimmed)) return false;
+        let stmtText = '';
+        for (let k = prevNonEmptyIdx; k >= 0; k--) {
+          const line = result[k].trim();
+          if (line.endsWith(';')) break;
+          stmtText = line + '\n' + stmtText;
+        }
+        if (/^\s*WITH\b/i.test(stmtText) && /[),]\s*$/.test(prevTrimmed)) return true;
+        if (/^(?:SELECT|VALUES)\b/i.test(trimmed) && (/^\s*INSERT\s+INTO\b/i.test(stmtText) || /\bAS\s*$/i.test(prevTrimmed))) return true;
+        return false;
+      })();
+      if (!isWithCteMainBody && !prevTrimmed.endsWith(';') && !/\b(UNION(?:\s+ALL)?|INTERSECT|EXCEPT|AND|OR|ON|WHERE|SET|FROM|JOIN)\s*$/i.test(prevTrimmed)) {
         result[prevNonEmptyIdx] = prevLine + ';';
       }
     }
@@ -169,6 +181,26 @@ export function cleanSqlSubmission(rawSql) {
   
   // 1. Strip UTF-8 BOM (\uFEFF) if present
   let text = rawSql.replace(/^\uFEFF/, '').trim();
+
+  // 1b. Detect RTF uploads ({\rtf1...) BEFORE JSON/terminal checks
+  if (/^\{\\rtf\d*/i.test(text)) {
+    let cleaned = text
+      .replace(/\{\\\*\\[^}]*\}/g, '')
+      .replace(/\{\\(?:fonttbl|colortbl|stylesheet|info|pict|object)[^{}]*(?:\{[^{}]*\}[^{}]*)*\}/gi, '')
+      .replace(/\\(?:par|line)\b\s?/g, '\n')
+      .replace(/\\tab\b\s?/g, '\t')
+      .replace(/\\'([0-9a-fA-F]{2})/g, (_, hex) => String.fromCharCode(parseInt(hex, 16)))
+      .replace(/\\([\\{}])/g, '$1')
+      .replace(/\\+\r?\n/g, '\n')
+      .replace(/\\+;/g, ';')
+      .replace(/\\[a-zA-Z]+-?\d*\s?/g, '')
+      .replace(/[{}]/g, '')
+      .trim();
+    if (!cleaned || !/\b(?:SELECT|CREATE|ALTER|INSERT|UPDATE|DELETE|WITH|DROP|GRANT|REVOKE|SHOW|EXPLAIN)\b/i.test(cleaned)) {
+      throw new Error('NOT_EVALUABLE: Submitted RTF file contains no extractable SQL statements. Please upload a plain .sql file.');
+    }
+    text = cleaned;
+  }
 
   // 2. Detect pgAdmin ERD diagram files (.pgerd JSON) or raw JSON uploads
   if (text.startsWith('{')) {

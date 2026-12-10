@@ -253,8 +253,26 @@ class SandboxedSqlRunner:
                     END $$;
                 """)
                 cur.execute(f'GRANT USAGE, CREATE ON SCHEMA "{self.schema_name}" TO "{self.runner_role}";')
+                try:
+                    cur.execute(f'REVOKE ALL ON SCHEMA public FROM "{self.runner_role}";')
+                except Exception:
+                    pass
+                self._grant_schema_read_privileges(cur)
         except Exception as role_init_err:
             logger.warning(f"Slot role provisioning notice: {role_init_err}")
+
+    def _grant_schema_read_privileges(self, cur):
+        """Grants least-privilege SELECT/USAGE on fixture tables & sequences inside this ephemeral schema."""
+        for stmt in [
+            f'GRANT USAGE ON SCHEMA "{self.schema_name}" TO "{self.runner_role}";',
+            f'GRANT SELECT ON ALL TABLES IN SCHEMA "{self.schema_name}" TO "{self.runner_role}";',
+            f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "{self.schema_name}" TO "{self.runner_role}";',
+            f'ALTER DEFAULT PRIVILEGES IN SCHEMA "{self.schema_name}" GRANT SELECT ON TABLES TO "{self.runner_role}";',
+        ]:
+            try:
+                cur.execute(stmt)
+            except Exception:
+                pass
 
     def _teardown_ephemeral_schema(self):
         """Unconditionally drops the ephemeral schema CASCADE on the autocommit admin connection."""
@@ -264,6 +282,10 @@ class SandboxedSqlRunner:
             with self.admin_conn.cursor() as cur:
                 try:
                     cur.execute("SET default_transaction_read_only = 'off';")
+                except Exception:
+                    pass
+                try:
+                    cur.execute(f'REVOKE ALL ON SCHEMA "{self.schema_name}" FROM "{self.runner_role}";')
                 except Exception:
                     pass
                 cur.execute(f'DROP SCHEMA IF EXISTS "{self.schema_name}" CASCADE;')
@@ -331,6 +353,40 @@ class SandboxedSqlRunner:
                                 cur.execute(f'SET search_path TO "{self.schema_name}", pg_catalog;')
                             except Exception:
                                 pass
+            self._grant_schema_read_privileges(cur)
+
+    def _enter_student_role(self, cur) -> bool:
+        """Switches session to the restricted slot role and verifies current_user."""
+        if not self.runner_role:
+            return False
+        try:
+            cur.execute(f'SET ROLE "{self.runner_role}";')
+        except Exception as role_err:
+            logger.error(f"Sandbox security: unable to switch to restricted execution role '{self.runner_role}': {role_err}")
+            raise RuntimeError(f"Sandbox security failure: could not switch to restricted role '{self.runner_role}': {role_err}")
+        cur.execute("SELECT session_user, current_user;")
+        _, c_user = cur.fetchone()
+        if c_user != self.runner_role:
+            raise RuntimeError(f"Sandbox security failure: current_user ({c_user}) does not match restricted role ({self.runner_role})")
+        return True
+
+    def _apply_resource_limits(self, cur, read_only: bool):
+        """Applies per-execution memory, temp disk, lock, and statement timeout limits."""
+        timeout_ms = self.timeout_seconds * 1000
+        work_mem = os.environ.get('SQL_WORK_MEM', '16MB')
+        temp_limit = os.environ.get('SQL_TEMP_FILE_LIMIT', '64MB')
+        for set_stmt in [
+            f"SET statement_timeout = '{timeout_ms}';",
+            "SET lock_timeout = '2000ms';",
+            "SET max_parallel_workers_per_gather = 0;",
+            f"SET work_mem = '{work_mem}';",
+            f"SET temp_file_limit = '{temp_limit}';",
+            f"SET default_transaction_read_only = '{'on' if read_only else 'off'}';",
+        ]:
+            try:
+                cur.execute(set_stmt)
+            except Exception:
+                pass
 
     def execute_query(
         self,
@@ -346,50 +402,17 @@ class SandboxedSqlRunner:
             Tuple of: (rows, column_names, has_overflow, execution_time_ms)
         """
         start_time = time.time()
-        timeout_ms = self.timeout_seconds * 1000
 
         try:
             with self.admin_conn.cursor() as cur:
                 # 1. Enforce strict session resource constraints: search_path puts pg_temp last to prevent shadowing
                 cur.execute(f'SET search_path TO "{self.schema_name}", pg_catalog, pg_temp;')
-                role_set = False
-                if is_student and self.runner_role:
-                    try:
-                        cur.execute(f'SET ROLE "{self.runner_role}";')
-                        role_set = True
-                    except Exception as role_err:
-                        logger.error(f"Sandbox security: unable to switch to restricted execution role '{self.runner_role}': {role_err}")
-                        raise RuntimeError(f"Sandbox security failure: could not switch to restricted role '{self.runner_role}': {role_err}")
-                    # Verify session role
-                    try:
-                        cur.execute("SELECT session_user, current_user;")
-                        s_user, c_user = cur.fetchone()
-                        if c_user != self.runner_role:
-                            raise RuntimeError(f"Sandbox security failure: current_user ({c_user}) does not match restricted role ({self.runner_role})")
-                    except Exception as verify_err:
-                        if "does not match" in str(verify_err):
-                            raise
-                for set_stmt in [
-                    f"SET statement_timeout = '{timeout_ms}';",
-                    "SET lock_timeout = '2000ms';",
-                    "SET max_parallel_workers_per_gather = 0;",
-                    "SET default_transaction_read_only = 'on';" if is_student else "SET default_transaction_read_only = 'off';"
-                ]:
-                    try:
-                        cur.execute(set_stmt)
-                    except Exception:
-                        pass
+                self._apply_resource_limits(cur, read_only=is_student)
+                role_set = self._enter_student_role(cur) if is_student else False
 
                 # 2. Execute query (strip public. prefixes so student queries target ephemeral schema)
-                try:
-                    query_to_run = re.sub(r'\bpublic\s*\.\s*', '', sql_query, flags=re.IGNORECASE) if is_student else sql_query
-                    cur.execute(query_to_run)
-                finally:
-                    if role_set:
-                        try:
-                            cur.execute("RESET ROLE;")
-                        except Exception:
-                            pass
+                query_to_run = re.sub(r'\bpublic\s*\.\s*', '', sql_query, flags=re.IGNORECASE) if is_student else sql_query
+                cur.execute(query_to_run)
 
                 col_names = []
                 if cur.description:
@@ -437,11 +460,12 @@ class SandboxedSqlRunner:
             if is_student and self.admin_conn:
                 try:
                     with self.admin_conn.cursor() as cur:
+                        cur.execute("RESET ROLE;")
                         cur.execute("SET default_transaction_read_only = 'off';")
                 except Exception:
                     pass
 
-    def execute_script(self, script_sql: str, preserve_create: bool = False) -> float:
+    def execute_script(self, script_sql: str, preserve_create: bool = False, is_student: bool = False) -> float:
         """
         Executes multi-statement DDL/DML script inside the worker-managed schema sandbox.
         Executes as a whole batch first; if any statement fails, executes statements
@@ -468,15 +492,9 @@ class SandboxedSqlRunner:
 
         with self.admin_conn.cursor() as cur:
             cur.execute(f'SET search_path TO "{self.schema_name}", pg_catalog;')
-            for set_stmt in [
-                f"SET statement_timeout = '{timeout_ms}';",
-                "SET lock_timeout = '2000ms';",
-                "SET default_transaction_read_only = 'off';"
-            ]:
-                try:
-                    cur.execute(set_stmt)
-                except Exception:
-                    pass
+            self._apply_resource_limits(cur, read_only=False)
+            if is_student:
+                self._enter_student_role(cur)
 
             try:
                 # Fast path: try running whole batch in 1 round trip
@@ -490,6 +508,9 @@ class SandboxedSqlRunner:
                     pass
                 try:
                     cur.execute(f'SET search_path TO "{self.schema_name}", pg_catalog;')
+                    self._apply_resource_limits(cur, read_only=False)
+                    if is_student:
+                        self._enter_student_role(cur)
                 except Exception:
                     pass
 
@@ -591,6 +612,13 @@ class SandboxedSqlRunner:
                         if len(self.last_script_errors) < 20:
                             self.last_script_errors.append(err_msg)
                         logger.warning(f"Individual statement failed: {stmt[:60]}... Error: {stmt_err}")
+            finally:
+                if is_student:
+                    try:
+                        cur.execute("RESET ROLE;")
+                    except Exception:
+                        pass
+                self._grant_schema_read_privileges(cur)
 
         return round((time.time() - start_time) * 1000, 2)
 

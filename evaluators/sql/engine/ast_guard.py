@@ -54,7 +54,7 @@ SAFE_CALLABLE_FUNCTIONS: Set[str] = {
     # String & Array Functions
     'upper', 'lower', 'length', 'char_length', 'octet_length', 'substring', 'substr',
     'trim', 'btrim', 'ltrim', 'rtrim', 'replace', 'concat', 'concat_ws', 'coalesce',
-    'nullif', 'least', 'greatest', 'lpad', 'rpad', 'reverse', 'position', 'instr',
+    'nullif', 'least', 'greatest', 'lpad', 'rpad', 'pad', 'reverse', 'position', 'instr',
     'left', 'right', 'initcap', 'repeat', 'split_part', 'format', 'ascii', 'chr',
     'regexp_replace', 'regexp_match', 'regexp_matches', 'string_to_array',
     'array_length', 'cardinality', 'unnest', 'generate_series', 'exploding_generate_series', 'md5', 'encode', 'decode',
@@ -278,8 +278,8 @@ def _validate_script_mode_statement(
     # Permitted DDL/DML statement classes
     if isinstance(stmt, exp.Create):
         target_kind = str(stmt.args.get('kind', '')).upper()
-        # Only TABLE, VIEW, INDEX, TYPE, SEQUENCE allowed
-        if target_kind not in ('TABLE', 'VIEW', 'INDEX', 'TYPE', 'SEQUENCE'):
+        # Only TABLE, VIEW, INDEX, TYPE, SEQUENCE, DATABASE allowed (CREATE DATABASE is safely skipped at execution)
+        if target_kind not in ('TABLE', 'VIEW', 'INDEX', 'TYPE', 'SEQUENCE', 'DATABASE'):
             detected_forbidden.append(
                 f"DISALLOWED_CREATE_OBJECT: 'CREATE {target_kind or stmt_class}' is prohibited. Only CREATE TABLE/VIEW/INDEX/TYPE/SEQUENCE are permitted."
             )
@@ -303,8 +303,34 @@ def _validate_script_mode_statement(
     elif isinstance(stmt, (exp.Insert, exp.Update, exp.Delete, exp.Select, exp.Union)):
         pass  # Standard permitted DML
 
-    elif stmt_class in ('Semicolon', 'Comment') or isinstance(stmt, (getattr(exp, 'Semicolon', exp.Expression), getattr(exp, 'Comment', exp.Expression), exp.Column, exp.Literal, exp.Identifier, exp.Var, exp.Anonymous)):
-        pass  # Harmless trailing semicolon, comment, or stray orphan token
+    elif (
+        stmt.__class__.__name__.lower() == 'explain'
+        or isinstance(stmt, getattr(exp, 'Explain', exp.Expression)) and stmt.__class__.__name__.lower() == 'explain'
+        or (isinstance(stmt, exp.Command) and str(getattr(stmt, 'this', '')).lower().startswith('explain'))
+    ):
+        pass  # EXPLAIN allowed in script mode for index/performance labs
+
+    elif stmt_class in ('Semicolon', 'Comment') or isinstance(stmt, (getattr(exp, 'Semicolon', exp.Expression), getattr(exp, 'Comment', exp.Expression), exp.Column, exp.Literal, exp.Identifier, exp.Var, exp.Anonymous, exp.Alias, exp.Tuple)):
+        pass  # Harmless trailing semicolon, comment, or stray orphan token/fragment
+
+    elif isinstance(stmt, exp.Command):
+        cmd_raw = str(stmt).strip()
+        cmd_head = (str(getattr(stmt, 'this', '') or '').strip().split()[:1] or [''])[0].upper()
+        cmd_rest = str(getattr(stmt, 'expression', '') or '').strip().upper()
+        dangerous_cmds = {
+            'GRANT', 'REVOKE', 'COPY', 'SET', 'RESET', 'DO', 'CALL', 'EXECUTE',
+            'PREPARE', 'DEALLOCATE', 'LOCK', 'LOAD', 'TRUNCATE', 'DROP', 'DISCARD',
+            'LISTEN', 'NOTIFY', 'VACUUM', 'ANALYZE', 'CLUSTER', 'REINDEX',
+        }
+        is_dangerous_create = cmd_head == 'CREATE' and any(
+            kw in cmd_rest.split()[:3] for kw in ('FUNCTION', 'PROCEDURE', 'TRIGGER', 'EXTENSION', 'ROLE', 'USER', 'SERVER', 'FOREIGN')
+        )
+        is_dangerous_alter = cmd_head == 'ALTER' and not re.match(r'^ALTER\s+TABLE\s*;?\s*$', cmd_raw, re.I)
+        if cmd_head in dangerous_cmds or is_dangerous_create or is_dangerous_alter:
+            detected_forbidden.append(
+                f"DISALLOWED_SCRIPT_STATEMENT: '{cmd_head}' command is not permitted in script mode."
+            )
+        # Otherwise treat as non-executable prose heading / placeholder (isolated at runtime)
 
     elif isinstance(stmt, exp.Transaction):
         detected_forbidden.append(
@@ -317,6 +343,16 @@ def _validate_script_mode_statement(
         )
 
 
+def _compute_ast_depth(node: exp.Expression) -> int:
+    """Computes actual recursive tree nesting depth (separate from total node count)."""
+    max_child = 0
+    for child in node.iter_expressions():
+        d = _compute_ast_depth(child)
+        if d > max_child:
+            max_child = d
+    return 1 + max_child
+
+
 def _inspect_subtree_recursively(
     stmt: exp.Expression,
     mode: str,
@@ -324,12 +360,12 @@ def _inspect_subtree_recursively(
     tables_referenced: Set[str]
 ) -> None:
     """Walks the full AST subtree to catch nested write operations, locks, and unsafe functions."""
-    depth = 0
+    tree_depth = _compute_ast_depth(stmt)
+    if tree_depth > MAX_AST_DEPTH:
+        detected_forbidden.append(f"AST_MAX_DEPTH_EXCEEDED: Statement nesting depth ({tree_depth}) exceeds maximum depth of {MAX_AST_DEPTH}.")
+        return
+
     for node in stmt.walk():
-        depth += 1
-        if depth > MAX_AST_DEPTH:
-            detected_forbidden.append(f"AST_MAX_DEPTH_EXCEEDED: Subtree exceeds maximum depth of {MAX_AST_DEPTH}.")
-            break
 
         # Disallow transaction nodes anywhere in tree
         is_transaction = (
@@ -341,15 +377,15 @@ def _inspect_subtree_recursively(
         if is_transaction:
             detected_forbidden.append("TRANSACTION_CONTROL_PROHIBITED: Transaction statements are not permitted.")
 
-        # Disallow EXPLAIN and EXPLAIN ANALYZE
+        # Disallow EXPLAIN and EXPLAIN ANALYZE in query_only mode (permitted in script mode for index/performance labs)
         is_explain = (
             node.__class__.__name__.lower() == 'explain' or
             getattr(node, 'key', '') == 'explain' or
-            (isinstance(node, exp.Command) and str(getattr(node, 'this', '')).lower() == 'explain') or
+            (isinstance(node, exp.Command) and str(getattr(node, 'this', '')).lower().startswith('explain')) or
             (hasattr(exp, 'Explain') and isinstance(node, getattr(exp, 'Explain')))
         )
-        if is_explain:
-            detected_forbidden.append("EXPLAIN_PROHIBITED: EXPLAIN and EXPLAIN ANALYZE statements are not permitted.")
+        if is_explain and mode == 'query_only':
+            detected_forbidden.append("EXPLAIN_PROHIBITED: EXPLAIN and EXPLAIN ANALYZE statements are not permitted in query-only mode.")
 
         # Disallow SELECT INTO
         if isinstance(node, exp.Into):
@@ -384,8 +420,9 @@ def _inspect_subtree_recursively(
             if func_name:
                 if func_name in FORBIDDEN_IDENTIFIERS:
                     detected_forbidden.append(f"FORBIDDEN_FUNCTION_CALL: '{func_name}' is prohibited.")
-                elif func_name in NONDETERMINISTIC_FUNCTIONS:
-                    detected_forbidden.append(f"NONDETERMINISTIC_FUNCTION_PROHIBITED: '{func_name}' is not permitted in deterministic grading tests.")
+                elif func_name in NONDETERMINISTIC_FUNCTIONS or func_name == 'rand':
+                    if mode == 'query_only':
+                        detected_forbidden.append(f"NONDETERMINISTIC_FUNCTION_PROHIBITED: '{func_name}' is not permitted in deterministic grading tests.")
                 elif func_name not in SAFE_CALLABLE_FUNCTIONS:
                     # Allow standard SQL function classes recognized by sqlglot
                     STANDARD_SQLGLOT_FUNCS = (
