@@ -276,15 +276,10 @@ export async function evaluateSqlSubmission(jobData, jobId) {
       };
     }
 
-    // ── Phase 2: Build engine payload ───────────────────────────────────
-    let mode = manifest.mode;
-    if (!mode) {
-      const hasDdl = studentSql && /^\s*(CREATE|ALTER|DROP)\b/im.test(studentSql);
-      const isDataModeling = /data\s*model|schema|ddl|table\s*creation|erd|foreign\s*key|primary\s*key/i.test(
-        JSON.stringify(manifest) + ' ' + JSON.stringify(rubric) + ' ' + (jobData.assignmentTitle || '')
-      );
-      mode = (hasDdl || isDataModeling) ? 'script' : 'query_only';
-    }
+    // ── Phase 2: Build engine payload (explicit mode, no keyword guessing) ──
+    const totalDeadlineMs = Number(process.env.SQL_EVAL_DEADLINE_MS) || 85000;
+    const deadlineAt = startTime + totalDeadlineMs;
+    const mode = manifest.mode || (manifest.referenceScript ? 'script' : 'query_only');
 
     const enginePayload = {
       contractVersion: '1.0',
@@ -295,17 +290,10 @@ export async function evaluateSqlSubmission(jobData, jobId) {
     };
 
     // ── Phase 3: Execute Python engine ──────────────────────────────────
-    // The engine handles:
-    //   - AST parsing & policy enforcement (sqlglot)
-    //   - Dual-role sandboxed PostgreSQL execution (admin DDL + runner SELECT)
-    //   - Reference query execution against visible & hidden fixtures
-    //   - Multiset result comparison with N+1 overflow detection
-    //   - Deterministic scoring with partial credit
-    //   - Schema cleanup (finally block + background sweeper)
-    // Database connections are closed inside the engine BEFORE returning.
     let engineResult;
     try {
-      engineResult = await runPythonEngine(enginePayload, 60000);
+      const pythonBudgetMs = Math.min(60000, Math.max(10000, deadlineAt - Date.now() - 15000));
+      engineResult = await runPythonEngine(enginePayload, pythonBudgetMs);
     } catch (engineErr) {
       logger.error(`[SqlEvaluator] Engine error for Job ${jobId}: ${engineErr.message}`);
 
@@ -338,7 +326,8 @@ export async function evaluateSqlSubmission(jobData, jobId) {
       };
     }
 
-    if (engineResult.status === 'EVALUATION_ERROR') {
+    if (engineResult.status === 'EVALUATION_ERROR' || engineResult.errorCategory === 'NOT_EVALUABLE') {
+      const mappedStatus = engineResult.errorCategory === 'NOT_EVALUABLE' ? 'NOT_EVALUABLE' : 'EVALUATION_ERROR';
       return {
         contract_version: '2.0',
         score: null,
@@ -353,17 +342,41 @@ export async function evaluateSqlSubmission(jobData, jobId) {
         test_results: engineResult.testResults || [],
         ast_analysis: engineResult.astAnalysis || {},
         execution_metrics: engineResult.executionMetrics || {},
-        evaluation_status: 'EVALUATION_ERROR',
+        evaluation_status: mappedStatus,
+        error_category: engineResult.errorCategory || 'INFRA',
         durationMs: Date.now() - startTime
       };
     }
 
-    // ── Phase 4: Criterion-First Deterministic Draft Scoring ────────────
-    const contractResult = evaluateScoringContract(rubric, engineResult);
+    // ── Phase 4: Criterion-First Deterministic Scoring ──────────────────
+    const contractResult = evaluateScoringContract(rubric, engineResult, {
+      legacyScoring: Boolean(manifest.legacyScoring),
+      scaleLegacyTo100: Boolean(manifest.scaleLegacyTo100),
+    });
+    if (contractResult.evaluation_status === 'EVALUATION_ERROR') {
+      return {
+        contract_version: '2.0',
+        score: null,
+        feedback: {
+          summary: contractResult.error || 'Rubric/test configuration error.',
+          strengths: [],
+          issues: [contractResult.error || 'Invalid rubric configuration.'],
+          breakdown: []
+        },
+        rubricFeedback: null,
+        rubric_breakdown: engineResult.rubricBreakdown || {},
+        test_results: engineResult.testResults || [],
+        ast_analysis: engineResult.astAnalysis || {},
+        execution_metrics: engineResult.executionMetrics || {},
+        evaluation_status: 'EVALUATION_ERROR',
+        error_category: contractResult.error_category || 'CONFIGURATION',
+        durationMs: Date.now() - startTime
+      };
+    }
     const deterministicScore = contractResult.final_score ?? 0;
 
-    // ── Phase 5: Top AI SQL Teacher Arbitration & Evidence-First Feedback ─
-    const isAiArbitrationEnabled = process.env.SQL_AI_ARBITRATION_ENABLED !== 'false';
+    // ── Phase 5: Option A — Engine Marks, AI Explains ───────────────────
+    const isAiArbitrationEnabled = process.env.SQL_AI_ARBITRATION_ENABLED === 'true';
     const maxDeltaEnv = process.env.SQL_AI_ARBITRATION_MAX_DELTA ? Number(process.env.SQL_AI_ARBITRATION_MAX_DELTA) : null;
     const forbiddenList = engineResult?.astAnalysis?.forbiddenDetected || engineResult?.astAnalysis?.forbidden_detected || [];
     const policyBlocked = forbiddenList.some((f) =>
@@ -373,7 +386,8 @@ export async function evaluateSqlSubmission(jobData, jobId) {
     let feedback;
     let aiResult = null;
     try {
-      const aiTimeoutMs = Number(process.env.SQL_AI_TIMEOUT_MS) || 45000;
+      const remainingMs = deadlineAt - Date.now() - 2000;
+      const aiTimeoutMs = Math.max(5000, Math.min(Number(process.env.SQL_AI_TIMEOUT_MS) || 30000, remainingMs));
       const aiTimeout = new Promise((resolve) => setTimeout(() => resolve(null), aiTimeoutMs));
       const enrichedEngine = {
         ...engineResult,

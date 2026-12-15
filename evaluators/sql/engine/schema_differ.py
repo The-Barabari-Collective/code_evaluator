@@ -168,6 +168,172 @@ def find_table_name_mappings(
     return mappings
 
 
+def _type_family(sql_type: str) -> str:
+    t = (sql_type or '').split('(')[0].strip().upper()
+    if t in ('DECIMAL', 'NUMERIC', 'FLOAT', 'FLOAT4', 'FLOAT8', 'DOUBLE', 'REAL', 'MONEY'):
+        return 'FLOAT'
+    if t in ('INT', 'INTEGER', 'INT2', 'INT4', 'INT8', 'BIGINT', 'SMALLINT', 'TINYINT', 'SERIAL', 'BIGSERIAL'):
+        return 'INT'
+    if t in ('VARCHAR', 'CHAR', 'TEXT', 'CHARACTER', 'NVARCHAR', 'VARYING', 'UUID'):
+        return 'TEXT'
+    if t in ('DATE', 'TIME', 'TIMESTAMP', 'TIMESTAMPTZ', 'INTERVAL'):
+        return 'DATE'
+    if t in ('BOOL', 'BOOLEAN'):
+        return 'BOOL'
+    return t
+
+
+def _extract_table_structures(sql_text: str) -> Dict[str, Dict[str, Any]]:
+    """Extracts structural signatures (col count, PK/FK flags, type families, columns) per CREATE TABLE."""
+    if not sql_text or not sql_text.strip() or not HAS_SQLGLOT:
+        return {}
+    structures: Dict[str, Dict[str, Any]] = {}
+    for raw_stmt in split_sql_statements(sql_text):
+        if not re.search(r'\bCREATE\s+TABLE\b', raw_stmt, re.I):
+            continue
+        try:
+            stmt = sqlglot.parse_one(raw_stmt, read='postgres')
+        except Exception:
+            continue
+        if not isinstance(stmt, exp.Create) or str(stmt.args.get('kind', '')).upper() != 'TABLE':
+            continue
+        tbl_expr = stmt.this
+        if isinstance(tbl_expr, exp.Schema) and isinstance(tbl_expr.this, exp.Table):
+            tbl_name = tbl_expr.this.name.lower()
+            cols = [e for e in tbl_expr.expressions if isinstance(e, exp.ColumnDef)]
+            has_pk = any(isinstance(e, exp.PrimaryKey) for e in tbl_expr.expressions) or any(
+                c.find(exp.PrimaryKeyColumnConstraint) is not None for c in cols
+            )
+            has_fk = any(isinstance(e, exp.ForeignKey) for e in tbl_expr.expressions) or any(
+                c.find(exp.Reference) is not None for c in cols
+            )
+            col_pairs = [
+                (c.name.lower(), str(c.args.get('kind', '')).split('(')[0].upper())
+                for c in cols if c.name
+            ]
+            types = sorted(t for _, t in col_pairs if t)
+            structures[tbl_name] = {
+                'col_count': len(cols),
+                'has_pk': has_pk,
+                'has_fk': has_fk,
+                'types': types,
+                'columns': col_pairs,
+            }
+    return structures
+
+
+_COL_SEMANTIC_GROUPS = (
+    {'cost', 'price', 'amount', 'fee', 'salary', 'rate', 'total', 'revenue', 'budget', 'wholesale'},
+    {'qty', 'quantity', 'count', 'stock', 'units', 'num'},
+    {'name', 'title', 'label'},
+    {'category', 'type', 'group', 'department', 'dept'},
+    {'city', 'location', 'address', 'region', 'place'},
+)
+
+
+def _col_semantic_match(a: str, b: str) -> bool:
+    ta = set(re.split(r'[_\s]+', a.lower()))
+    tb = set(re.split(r'[_\s]+', b.lower()))
+    if ta & tb:
+        return True
+    return any((ta & grp) and (tb & grp) for grp in _COL_SEMANTIC_GROUPS)
+
+
+def infer_column_mapping(student_sql: str, ref_sql: str) -> Dict[str, Any]:
+    """Unambiguously maps reference column names to student column names for matched tables."""
+    if not student_sql or not ref_sql:
+        return {}
+    stu_structs = _extract_table_structures(student_sql)
+    ref_structs = _extract_table_structures(ref_sql)
+    if not stu_structs or not ref_structs:
+        return {}
+
+    col_maps: Dict[str, Dict[str, str]] = {}
+    for ref_tbl, ref_info in ref_structs.items():
+        if ref_tbl not in stu_structs:
+            continue
+        ref_cols = ref_info.get('columns', [])
+        stu_cols = stu_structs[ref_tbl].get('columns', [])
+        stu_names = {c for c, _ in stu_cols}
+        used_stu = {c for c, _ in ref_cols if c in stu_names}
+        tbl_map: Dict[str, str] = {}
+
+        for rc_name, rc_type in ref_cols:
+            if rc_name in stu_names:
+                continue
+            rc_fam = _type_family(rc_type)
+            avail = [(sc, st) for sc, st in stu_cols if sc not in used_stu]
+            cands = [(sc, st) for sc, st in avail if _type_family(st) == rc_fam]
+            if not cands and rc_fam in ('FLOAT', 'INT'):
+                cands = [(sc, st) for sc, st in avail if _type_family(st) in ('FLOAT', 'INT')]
+            if len(cands) == 1:
+                chosen = cands[0][0]
+            elif len(cands) > 1:
+                sem = [sc for sc, _ in cands if _col_semantic_match(rc_name, sc)]
+                if len(sem) == 1:
+                    chosen = sem[0]
+                else:
+                    sims = [(compute_name_similarity(rc_name, sc), sc) for sc, _ in cands]
+                    sims.sort(reverse=True)
+                    chosen = sims[0][1] if (sims[0][0] >= 0.6 and sims[0][0] > sims[1][0]) else None
+            else:
+                chosen = None
+            if chosen:
+                tbl_map[rc_name] = chosen
+                used_stu.add(chosen)
+
+        if tbl_map:
+            col_maps[ref_tbl] = tbl_map
+
+    return {'columns': col_maps} if col_maps else {}
+
+
+def _find_structural_table_mappings(
+    student_sql: str,
+    ref_sql: str,
+    unmapped_student: List[str],
+    unmapped_expected: List[str],
+) -> Dict[str, Tuple[str, float]]:
+    """Unambiguous structural mapping for creative table names (matches PK/FK semantics & column types)."""
+    if not unmapped_student or not unmapped_expected or not ref_sql:
+        return {}
+    s_structs = _extract_table_structures(student_sql)
+    r_structs = _extract_table_structures(ref_sql)
+    mappings: Dict[str, Tuple[str, float]] = {}
+    used_expected: Set[str] = set()
+
+    for s_tbl in unmapped_student:
+        s_info = s_structs.get(s_tbl.lower())
+        if not s_info or s_info['col_count'] == 0:
+            continue
+        candidates: List[Tuple[str, float]] = []
+        for e_tbl in unmapped_expected:
+            if e_tbl in used_expected:
+                continue
+            e_info = r_structs.get(e_tbl.lower())
+            if not e_info or e_info['col_count'] == 0:
+                continue
+            # Preserve PK/FK roles when disambiguating multiple tables
+            if (len(unmapped_expected) > 1 or len(unmapped_student) > 1) and (s_info['has_pk'] != e_info['has_pk'] or s_info['has_fk'] != e_info['has_fk']):
+                continue
+            if abs(s_info['col_count'] - e_info['col_count']) > 2:
+                continue
+            s_set = {_type_family(t) for t in s_info['types']}
+            e_set = {_type_family(t) for t in e_info['types']}
+            type_overlap = len(s_set & e_set) / max(1, len(e_set))
+            if type_overlap >= 0.65:
+                score = round(0.8 + 0.2 * type_overlap - 0.03 * abs(s_info['col_count'] - e_info['col_count']), 2)
+                candidates.append((e_tbl, score))
+
+        candidates.sort(key=lambda x: x[1], reverse=True)
+        # Only accept if strictly unambiguous (single candidate or clear top score)
+        if len(candidates) == 1 or (len(candidates) > 1 and candidates[0][1] - candidates[1][1] >= 0.05):
+            best_tbl, best_score = candidates[0]
+            mappings[s_tbl] = (best_tbl, best_score)
+            used_expected.add(best_tbl)
+    return mappings
+
+
 def normalize_student_ddl(
     sql_text: str,
     manifest: Dict[str, Any]
@@ -183,6 +349,21 @@ def normalize_student_ddl(
 
     created_tables = extract_created_tables(sql_text)
     mappings = find_table_name_mappings(created_tables, expected_tables)
+
+    unmapped_student = [t for t in created_tables if t not in mappings and t not in expected_tables]
+    unmapped_expected = [t for t in expected_tables if t not in created_tables and t not in {v[0] for v in mappings.values()}]
+    ref_sql = '\n'.join(
+        p for p in [
+            manifest.get('setupSql'),
+            manifest.get('schema'),
+            manifest.get('referenceScript'),
+            manifest.get('referenceSql'),
+            manifest.get('referenceDdl'),
+        ] if isinstance(p, str) and p.strip()
+    )
+    if unmapped_student and unmapped_expected and ref_sql:
+        struct_maps = _find_structural_table_mappings(sql_text, ref_sql, unmapped_student, unmapped_expected)
+        mappings.update(struct_maps)
 
     if not mappings:
         return sql_text, {}, []
@@ -202,7 +383,7 @@ def normalize_student_ddl(
 
         notice = (
             f"Table '{student_name}' was automatically mapped to required '{canonical_name}' "
-            f"(fuzzy similarity {int(score * 100)}%). Evaluated with a minor naming deduction."
+            f"(similarity {int(score * 100)}%)."
         )
         applied_notices.append(notice)
         logger.info(f"[SchemaDiffer] {notice}")

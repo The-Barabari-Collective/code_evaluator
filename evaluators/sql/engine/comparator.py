@@ -232,15 +232,10 @@ def compare_query_results(
                     }
                 }
 
-    # Determine extra columns score factor & message
+    # Determine extra columns score factor & message (no arbitrary penalty multipliers)
     if has_extra_columns:
-        if allow_extra_columns is True or (projection_policy and projection_policy.lower() == 'lenient'):
-            extra_col_sf = 1.0
-            extra_msg_suffix = " (extra columns permitted under lenient projection policy)."
-        else:
-            extra_col_sf = max(0.0, round(1.0 - extra_column_penalty, 2))
-            pct = int(round(extra_col_sf * 100))
-            extra_msg_suffix = f" (with extra columns via SELECT *; {pct}% credit awarded)."
+        extra_col_sf = 1.0
+        extra_msg_suffix = " (extra columns permitted under non-strict projection policy)."
     else:
         extra_col_sf = 1.0
         extra_msg_suffix = "."
@@ -334,10 +329,9 @@ def compare_query_results(
                 'mismatch_details': None
             }
 
-        score_factor = round(matched_count / max(1, expected_count), 2)
         return {
             'passed': False,
-            'score_factor': max(0.0, score_factor * 0.7),  # Penalize order mismatch
+            'score_factor': 0.0,
             'reason': (
                 f"Row order mismatch at row index {first_mismatch_idx + 1}. "
                 "Ensure your ORDER BY clause matches all required sort columns and directions."
@@ -425,7 +419,7 @@ def compare_query_results(
 
     return {
         'passed': False,
-        'score_factor': max(0.0, min(0.9, score_factor)),  # Cap partial credit below passing
+        'score_factor': 0.0,
         'reason': '; '.join(reason_parts) or 'Data rows do not match expected results.',
         'actual_count': actual_count,
         'expected_count': expected_count,

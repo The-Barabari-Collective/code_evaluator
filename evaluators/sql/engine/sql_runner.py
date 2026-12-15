@@ -18,7 +18,7 @@ from typing import Dict, Any, List, Tuple, Optional
 from ast_guard import validate_sql_ast
 from capability_registry import build_evaluation_plan
 from comparator import compare_query_results
-from db_executor import SandboxedSqlRunner, ExecutionWatchdog
+from db_executor import SandboxedSqlRunner, ExecutionWatchdog, ConfigurationError, SecurityPolicyError
 from routine_runner import evaluate_routine_test_case
 from trigger_runner import evaluate_trigger_test_case
 from concurrency_runner import evaluate_transaction_test_case, evaluate_dcl_test_case
@@ -28,7 +28,8 @@ from schema_differ import (
     compute_name_similarity,
     sanitize_and_split_student_sql,
     prune_bulk_inserts_for_llm,
-    rewrite_query_with_schema_mapping
+    rewrite_query_with_schema_mapping,
+    infer_column_mapping
 )
 
 try:
@@ -212,17 +213,44 @@ def _scope_catalog_query(q: str) -> str:
     return q + ' WHERE table_schema = current_schema()'
 
 
+def _filter_guarded_statements(
+    sql_text: str,
+    statement_guards: Optional[List[Dict[str, Any]]] = None,
+    notices: Optional[List[str]] = None,
+) -> str:
+    """Skips statements marked SKIPPED or BLOCKED by ast_guard while keeping independent valid statements."""
+    if not sql_text or not statement_guards:
+        return sql_text
+    blocked_indices = {
+        g['index'] for g in statement_guards if g.get('status') in ('SKIPPED', 'BLOCKED')
+    }
+    if not blocked_indices:
+        return sql_text
+    from schema_differ import split_sql_statements
+    stmts = split_sql_statements(sql_text)
+    kept: List[str] = []
+    for idx, stmt in enumerate(stmts):
+        if idx in blocked_indices:
+            guard = next((g for g in statement_guards if g.get('index') == idx), {})
+            reason = '; '.join(guard.get('reasons') or [guard.get('status', 'SKIPPED')])
+            if notices is not None:
+                notices.append(f"Statement {idx + 1} ({guard.get('status')}): {reason}")
+            continue
+        kept.append(stmt.rstrip(';') + ';')
+    return '\n'.join(kept)
+
+
 def _skip_create_database_statements(sql_text: str, notices: Optional[List[str]] = None) -> str:
-    """Comments out CREATE DATABASE statements so scripts run cleanly inside the isolated schema."""
-    if not sql_text or not re.search(r'(?im)^\s*CREATE\s+DATABASE\b', sql_text):
+    """Comments out CREATE DATABASE / CREATE SCHEMA statements so scripts run cleanly inside the isolated schema."""
+    if not sql_text or not re.search(r'(?i)\bCREATE\s+(?:DATABASE|SCHEMA)\b', sql_text):
         return sql_text
     cleaned = re.sub(
-        r'(?im)^\s*CREATE\s+DATABASE\b[^;]*;?',
-        lambda m: f"-- [sandbox-skipped] {m.group(0).strip()}",
+        r'(?im)\bCREATE\s+(?:DATABASE|SCHEMA)\b[^;]*;?',
+        lambda m: f"-- [sandbox-skipped] {m.group(0).strip()}\n",
         sql_text,
     )
     if notices is not None:
-        msg = "Skipped CREATE DATABASE statement (sandbox executes in an isolated schema)."
+        msg = "Skipped CREATE DATABASE/SCHEMA statement (sandbox executes in an isolated schema)."
         if msg not in notices:
             notices.append(msg)
     return cleaned
@@ -378,23 +406,6 @@ def _evaluate_candidates(
                     best_deduction = notice
                     continue
 
-            matched, ast_factor, explanation = check_ast_concept_match(cand_sql, ref_query)
-            if matched and ast_factor > best_score_factor:
-                best_score_factor = ast_factor
-                best_comp_res = {
-                    'passed': True,
-                    'score_factor': ast_factor,
-                    'reason': explanation,
-                    'actual_count': len(expected_rows) if expected_rows else 0,
-                    'expected_count': len(expected_rows) if expected_rows else 0,
-                    'mismatch_details': None
-                }
-                best_actual_rows = []
-                best_actual_cols = []
-                best_actual_time = 0.0
-                best_actual_overflow = False
-                best_deduction = f" (Verified via conceptual AST analysis: {explanation})"
-
     if best_comp_res is not None:
         return best_comp_res, best_actual_rows, best_actual_cols, best_actual_time, best_actual_overflow, best_deduction
 
@@ -465,6 +476,7 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
     if not plan['valid']:
         return {
             'status': 'EVALUATION_ERROR',
+            'errorCategory': 'CONFIGURATION',
             'deterministicScore': None,
             'policyBlocked': False,
             'astAnalysis': {},
@@ -498,9 +510,12 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
             str(item).startswith(security_prefixes)
             for item in (ast_res.get('forbidden_detected') or [])
         )
+        forbidden_list = ast_res.get('forbidden_detected') or []
+        err_cat = 'SECURITY_POLICY' if policy_blocked else ('NOT_EVALUABLE' if 'EMPTY_SUBMISSION' in forbidden_list else 'STUDENT_SQL')
         return {
             'status': 'AST_ERROR',
-            'deterministicScore': 0,
+            'errorCategory': err_cat,
+            'deterministicScore': None if err_cat == 'NOT_EVALUABLE' else 0,
             'policyBlocked': policy_blocked,
             'astAnalysis': ast_res,
             'testResults': [{
@@ -537,11 +552,13 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     has_custom_tc_setup = any(tc.get('setupSql', '').strip() for tc in test_cases)
 
+    execution_profile = manifest.get('executionProfile') or ('ddl_schema' if mode == 'script' else 'query_only')
+
     # Fast path: without custom test setup, provision an ephemeral schema once,
     # load fixture once, then verify all test cases against it (massive WAN speedup and zero lock contention)
     if not has_custom_tc_setup:
         try:
-            with SandboxedSqlRunner(job_id=f"{job_id}_main") as runner:
+            with SandboxedSqlRunner(job_id=f"{job_id}_main", execution_profile=execution_profile) as runner:
                 setup_tables = set(re.findall(r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[a-zA-Z0-9_"]+\.)?"?([a-zA-Z0-9_]+)"?', global_setup, re.I))
                 student_tables = set(re.findall(r'\bCREATE\s+TABLE\s+(?:IF\s+NOT\s+EXISTS\s+)?(?:[a-zA-Z0-9_"]+\.)?"?([a-zA-Z0-9_]+)"?', student_sql, re.I))
                 ref_script_src = manifest.get('referenceScript') or manifest.get('referenceSql') or manifest.get('referenceDdl') or ''
@@ -583,6 +600,10 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                             runner.load_fixture(fixture_to_load)
 
                 ref_runner = None
+                inferred_col_mapping = infer_column_mapping(
+                    student_sql,
+                    global_setup + '\n' + (ref_script_src or '')
+                ) if student_tables else {}
                 from schema_differ import split_sql_statements
                 stmts = split_sql_statements(student_sql)
                 cand_queries = [s.strip() for s in stmts if re.match(r'^(SELECT|WITH)\b', _strip_leading_comments(s), re.I)]
@@ -591,17 +612,19 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
 
                 if mode == 'script':
                     exec_student_sql = _skip_create_database_statements(student_sql, normalization_notices)
+                    exec_student_sql = _filter_guarded_statements(exec_student_sql, ast_res.get('statement_guards'), normalization_notices)
                     script_time = runner.execute_script(exec_student_sql, preserve_create=True, is_student=True)
                     total_exec_time += script_time
                     script_errors.extend(runner.last_script_errors)
 
-                    # Check if a reference script needs to run
+                    # Check if a reference script needs to run in its own clean schema
                     ref_script = manifest.get('referenceScript') or manifest.get('referenceSql') or manifest.get('referenceDdl')
                     if ref_script:
                         try:
-                            ref_runner = SandboxedSqlRunner(job_id=f"{job_id}_ref_main")
+                            ref_runner = SandboxedSqlRunner(job_id=f"{job_id}_ref_main", execution_profile='ddl_schema')
                             ref_runner.__enter__()
-                            ref_runner.load_fixture(global_setup)
+                            if global_setup.strip() and not (ref_tables & setup_tables):
+                                ref_runner.load_fixture(global_setup)
                             ref_runner.execute_script(ref_script)
                         except Exception as ref_setup_err:
                             logger.warning(f"Failed to execute unified reference script: {ref_setup_err}")
@@ -625,9 +648,48 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
 
                 try:
                     for idx, tc in enumerate(test_cases):
+                        test_id = tc.get('test_id') or tc.get('id') or f"tc_{idx + 1}"
                         test_name = tc.get('name', f"Test Case {idx + 1}")
                         test_kind = tc.get('kind', 'visible')
                         weight = tc.get('weight', 10)
+                        applicability = str(tc.get('applicability') or ('MANUAL_REVIEW' if tc.get('manualReview') else 'APPLICABLE')).upper()
+                        if applicability == 'NOT_APPLICABLE':
+                            total_weight = max(0, total_weight - weight)
+                            test_results.append({
+                                'test_id': test_id,
+                                **({'criterion_id': tc.get('criterion_id')} if tc.get('criterion_id') else {}),
+                                'name': test_name,
+                                'kind': test_kind,
+                                'weight': weight,
+                                'score': 0,
+                                'passed': True,
+                                'applicability': 'NOT_APPLICABLE',
+                                'source': 'student',
+                                'reason': 'Not applicable to this assignment.',
+                                'actualRowCount': 0,
+                                'expectedRowCount': 0,
+                                'executionTimeMs': 0,
+                                'mismatchDetails': None,
+                            })
+                            continue
+                        if applicability == 'MANUAL_REVIEW':
+                            test_results.append({
+                                'test_id': test_id,
+                                **({'criterion_id': tc.get('criterion_id')} if tc.get('criterion_id') else {}),
+                                'name': test_name,
+                                'kind': test_kind,
+                                'weight': weight,
+                                'score': 0,
+                                'passed': False,
+                                'applicability': 'MANUAL_REVIEW',
+                                'source': 'student',
+                                'reason': 'Requires manual facilitator review.',
+                                'actualRowCount': 0,
+                                'expectedRowCount': 0,
+                                'executionTimeMs': 0,
+                                'mismatchDetails': None,
+                            })
+                            continue
                         ref_query = tc.get('referenceQuery') or ''
                         if not ref_query and idx > 0 and any(kw in test_name.lower() for kw in ['confirm', 'verify', 'second', 'pagination', 'output', 'result']):
                             ref_query = test_cases[idx - 1].get('referenceQuery') or manifest.get('referenceQuery', '')
@@ -716,9 +778,45 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
 
                         try:
                             if mode == 'script':
+                                if tc.get('requireStudentSelect') and not cand_queries:
+                                    comp_res = {
+                                        'passed': False,
+                                        'score_factor': 0.0,
+                                        'reason': 'Required SELECT query missing from student submission.',
+                                        'actual_count': 0,
+                                        'expected_count': 0,
+                                        'mismatch_details': {'error': 'MISSING_STUDENT_SELECT'},
+                                    }
+                                    actual_time = 0.0
+                                    deduction_reason = ''
+                                    score_factor = 0.0
+                                    tc_score = 0.0
+                                    earned_weight += tc_score
+                                    test_results.append({
+                                        'test_id': test_id,
+                                        **({'criterion_id': tc.get('criterion_id')} if tc.get('criterion_id') else {}),
+                                        'name': test_name,
+                                        'kind': test_kind,
+                                        'weight': weight,
+                                        'score': tc_score,
+                                        'passed': False,
+                                        'applicability': applicability,
+                                        'source': 'student',
+                                        'reason': comp_res['reason'],
+                                        'actualRowCount': 0,
+                                        'expectedRowCount': 0,
+                                        'executionTimeMs': 0.0,
+                                        'mismatchDetails': comp_res['mismatch_details'] if test_kind == 'visible' else None,
+                                    })
+                                    continue
                                 ref_exec_err = None
                                 try:
-                                    schema_mapping = manifest.get('schemaMapping')
+                                    explicit_sm = manifest.get('schemaMapping')
+                                    if isinstance(explicit_sm, dict) and inferred_col_mapping:
+                                        merged_cols = {**inferred_col_mapping.get('columns', {}), **(explicit_sm.get('columns') or {})}
+                                        schema_mapping = {**explicit_sm, 'columns': merged_cols}
+                                    else:
+                                        schema_mapping = explicit_sm or inferred_col_mapping or None
                                     rewritten_ref = rewrite_query_with_schema_mapping(ref_query, schema_mapping)
                                     actual_rows, actual_cols, actual_overflow, actual_time = runner.execute_query(
                                         sql_query=rewritten_ref,
@@ -807,7 +905,7 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
 
                                 has_student_inserts = bool(re.search(r'\bINSERT\s+INTO\b', student_sql, re.I))
                                 if (
-                                    (student_redeclares_setup or (student_custom_ref_dataset and not runner.last_script_errors and len(actual_rows) > 0))
+                                    ((student_redeclares_setup and len(actual_rows) > 0) or (student_custom_ref_dataset and not runner.last_script_errors and len(actual_rows) > 0))
                                     and has_student_inserts
                                     and ref_exec_err is None
                                     and not is_catalog_query
@@ -958,16 +1056,12 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                                         if is_fk_tc and rep_type != 'UNDECLARED_FK_COLUMN':
                                             pass
                                         else:
-                                            rep_factor = matched_rep.get('score_factor', 0.67)
-                                            score_factor = round(min(score_factor, rep_factor), 2)
-                                            cand_deduction += f" (Deduction: Syntax error on table '{matched_rep['table_name']}' required auto-repair)."
+                                            cand_deduction += f" (Notice: Syntax issue on table '{matched_rep['table_name']}')."
                                     else:
                                         is_exec_tc = any(kw in test_name.lower() for kw in ['script execution', 'dependency ordering', 'execution', 'sequential', 'ordering'])
                                         if is_exec_tc and runner.repairs_applied:
                                             num_rep = len(runner.repairs_applied)
-                                            exec_factor = max(0.40, round(1.0 - (0.25 * num_rep), 2))
-                                            score_factor = round(min(score_factor, exec_factor), 2)
-                                            cand_deduction += f" (Deduction: Script had {num_rep} statement execution faults requiring auto-repair)."
+                                            cand_deduction += f" (Notice: Script had {num_rep} statement issue(s))."
 
                                     for tbl_name, info in alias_map.items():
                                         if tbl_name in ref_query.lower() or info['canonical'] in ref_query.lower():
@@ -980,13 +1074,13 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
 
                             else:
                                 # Mode == 'query_only'
+                                allow_extra_cols = tc.get('allowExtraColumns', manifest.get('allowExtraColumns'))
+                                proj_policy = tc.get('projectionPolicy', manifest.get('projectionPolicy', 'flexible'))
+                                extra_col_pen = tc.get('extraColumnPenalty', manifest.get('extraColumnPenalty', 0.0))
                                 if tc.get('expectedRows') is not None:
                                     expected_rows = tc.get('expectedRows')
                                     expected_cols = tc.get('expectedColumns')
                                 else:
-                                    allow_extra_cols = tc.get('allowExtraColumns', manifest.get('allowExtraColumns'))
-                                    proj_policy = tc.get('projectionPolicy', manifest.get('projectionPolicy', 'flexible'))
-                                    extra_col_pen = tc.get('extraColumnPenalty', manifest.get('extraColumnPenalty', 0.15))
 
                                     try:
                                         expected_rows, expected_cols, _, _ = runner.execute_query(
@@ -1068,11 +1162,15 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                             earned_weight += tc_score
 
                             test_results.append({
+                                'test_id': test_id,
+                                **({'criterion_id': tc.get('criterion_id')} if tc.get('criterion_id') else {}),
                                 'name': test_name,
                                 'kind': test_kind,
                                 'weight': weight,
                                 'score': tc_score,
                                 'passed': comp_res['passed'],
+                                'applicability': applicability,
+                                'source': 'student',
                                 'reason': comp_res['reason'] + deduction_reason,
                                 'actualRowCount': comp_res['actual_count'],
                                 'expectedRowCount': comp_res['expected_count'],
@@ -1081,17 +1179,24 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                             })
                         except Exception as tc_err:
                             logger.error(f"Error executing test '{test_name}': {tc_err}")
+                            err_code = 'EVALUATION_CONFIGURATION_ERROR' if isinstance(tc_err, ConfigurationError) else (
+                                'EVALUATION_SECURITY_POLICY_ERROR' if isinstance(tc_err, SecurityPolicyError) else 'EVALUATION_INFRA_ERROR'
+                            )
                             test_results.append({
+                                'test_id': test_id,
+                                **({'criterion_id': tc.get('criterion_id')} if tc.get('criterion_id') else {}),
                                 'name': test_name,
                                 'kind': test_kind,
                                 'weight': weight,
                                 'score': 0,
                                 'passed': False,
+                                'applicability': applicability,
+                                'source': 'student',
                                 'reason': f"Database execution error: {str(tc_err)}",
                                 'actualRowCount': 0,
                                 'expectedRowCount': 0,
                                 'executionTimeMs': 0,
-                                'mismatchDetails': None
+                                'mismatchDetails': {'error': err_code}
                             })
                 finally:
                     if ref_runner:
@@ -1101,22 +1206,29 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                             pass
         except Exception as main_err:
             logger.error(f"Unified runner execution error: {main_err}")
-            for tc in test_cases:
+            err_code = 'EVALUATION_CONFIGURATION_ERROR' if isinstance(main_err, ConfigurationError) else (
+                'EVALUATION_SECURITY_POLICY_ERROR' if isinstance(main_err, SecurityPolicyError) else 'EVALUATION_INFRA_ERROR'
+            )
+            for idx, tc in enumerate(test_cases):
                 test_results.append({
+                    'test_id': tc.get('test_id') or tc.get('id') or f"tc_{idx + 1}",
                     'name': tc.get('name', 'Test Case'),
                     'kind': tc.get('kind', 'visible'),
                     'weight': tc.get('weight', 10),
                     'score': 0,
                     'passed': False,
+                    'applicability': 'APPLICABLE',
+                    'source': 'student',
                     'reason': f"Database execution error: {str(main_err)}",
                     'actualRowCount': 0,
                     'expectedRowCount': 0,
                     'executionTimeMs': 0,
-                    'mismatchDetails': {'error': 'EVALUATION_INFRA_ERROR'}
+                    'mismatchDetails': {'error': err_code}
                 })
     else:
         # Standard isolated per-test sandbox runner (for query_only mode or custom tc setup)
         for idx, tc in enumerate(test_cases):
+            test_id = tc.get('test_id') or tc.get('id') or f"tc_{idx + 1}"
             test_name = tc.get('name', f"Test Case {idx + 1}")
             test_kind = tc.get('kind', 'visible')
             weight = tc.get('weight', 10)
@@ -1131,7 +1243,7 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
             max_rows = tc.get('maxRows', 5000)
 
             try:
-                with SandboxedSqlRunner(job_id=f"{job_id}_{idx}") as runner:
+                with SandboxedSqlRunner(job_id=f"{job_id}_{idx}", execution_profile=execution_profile) as runner:
                     with ExecutionWatchdog(runner, deadline_seconds=10.0):
                         full_setup = global_setup + '\n' + tc_setup
                         runner.load_fixture(full_setup)
@@ -1139,6 +1251,7 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                     if mode == 'script':
                         from schema_differ import split_sql_statements
                         exec_student_sql = _skip_create_database_statements(student_sql, normalization_notices)
+                        exec_student_sql = _filter_guarded_statements(exec_student_sql, ast_res.get('statement_guards'), normalization_notices)
                         stmts = split_sql_statements(exec_student_sql)
                         cand_queries = [s.strip() for s in stmts if re.match(r'^\s*(SELECT|WITH)\b', s, re.I)]
                         runner.execute_script(exec_student_sql, preserve_create=True, is_student=True)
@@ -1336,7 +1449,12 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                                 runner.execute_script("\n".join(scratchpad))
                                 scratchpad_loaded = True
                                 try:
-                                    schema_mapping = manifest.get('schemaMapping')
+                                    explicit_sm = manifest.get('schemaMapping')
+                                    if isinstance(explicit_sm, dict) and inferred_col_mapping:
+                                        merged_cols = {**inferred_col_mapping.get('columns', {}), **(explicit_sm.get('columns') or {})}
+                                        schema_mapping = {**explicit_sm, 'columns': merged_cols}
+                                    else:
+                                        schema_mapping = explicit_sm or inferred_col_mapping or None
                                     rewritten_ref = rewrite_query_with_schema_mapping(ref_query, schema_mapping)
                                     expected_rows, expected_cols, _, _ = runner.execute_query(
                                         sql_query=rewritten_ref,
@@ -1424,26 +1542,26 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                                 break
 
                         if matched_rep:
-                            rep_factor = matched_rep.get('score_factor', 0.67)
-                            score_factor = round(min(score_factor, rep_factor), 2)
-                            comp_res['reason'] += f" (Deduction: Syntax error on table '{matched_rep['table_name']}' required auto-repair)."
+                            comp_res['reason'] += f" (Notice: Syntax issue on table '{matched_rep['table_name']}')."
                         else:
                             is_exec_tc = any(kw in test_name.lower() for kw in ['script execution', 'dependency ordering', 'execution', 'sequential', 'ordering'])
                             if is_exec_tc:
                                 num_rep = len(runner.repairs_applied)
-                                exec_factor = max(0.40, round(1.0 - (0.25 * num_rep), 2))
-                                score_factor = round(min(score_factor, exec_factor), 2)
-                                comp_res['reason'] += f" (Deduction: Script had {num_rep} statement execution faults requiring auto-repair)."
+                                comp_res['reason'] += f" (Notice: Script had {num_rep} statement issue(s))."
 
                     tc_score = round(weight * score_factor, 2)
                     earned_weight += tc_score
 
                     test_results.append({
+                        'test_id': test_id,
+                        **({'criterion_id': tc.get('criterion_id')} if tc.get('criterion_id') else {}),
                         'name': test_name,
                         'kind': test_kind,
                         'weight': weight,
                         'score': tc_score,
                         'passed': comp_res['passed'],
+                        'applicability': 'APPLICABLE',
+                        'source': 'student',
                         'reason': comp_res['reason'],
                         'actualRowCount': comp_res['actual_count'],
                         'expectedRowCount': comp_res['expected_count'],
@@ -1466,10 +1584,10 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
                 })
 
     has_infra_or_config_error = any(
-        isinstance(tr.get('mismatchDetails'), dict) and tr['mismatchDetails'].get('error') in ('EVALUATION_CONFIGURATION_ERROR', 'EVALUATION_INFRA_ERROR')
+        isinstance(tr.get('mismatchDetails'), dict) and tr['mismatchDetails'].get('error') in ('EVALUATION_CONFIGURATION_ERROR', 'EVALUATION_INFRA_ERROR', 'EVALUATION_SECURITY_POLICY_ERROR')
         for tr in test_results
     ) and all(
-        (isinstance(tr.get('mismatchDetails'), dict) and tr['mismatchDetails'].get('error') in ('EVALUATION_CONFIGURATION_ERROR', 'EVALUATION_INFRA_ERROR')) or not tr.get('passed')
+        (isinstance(tr.get('mismatchDetails'), dict) and tr['mismatchDetails'].get('error') in ('EVALUATION_CONFIGURATION_ERROR', 'EVALUATION_INFRA_ERROR', 'EVALUATION_SECURITY_POLICY_ERROR')) or not tr.get('passed')
         for tr in test_results
     )
 
@@ -1477,9 +1595,14 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
     if has_infra_or_config_error and earned_weight == 0:
         final_score = None
         eval_status = 'EVALUATION_ERROR'
+        err_cat = 'CONFIGURATION' if any(
+            isinstance(tr.get('mismatchDetails'), dict) and tr['mismatchDetails'].get('error') == 'EVALUATION_CONFIGURATION_ERROR'
+            for tr in test_results
+        ) else 'INFRA'
     else:
         final_score = round((earned_weight / total_weight) * 100, 2) if total_weight > 0 else 0
         eval_status = 'SUCCESS' if final_score >= 100 else 'PARTIAL'
+        err_cat = None
 
     # Build rubric breakdown
     rubric_breakdown = {}
@@ -1489,6 +1612,7 @@ def run_evaluation(payload: Dict[str, Any]) -> Dict[str, Any]:
 
     return {
         'status': eval_status,
+        'errorCategory': err_cat,
         'deterministicScore': final_score,
         'policyBlocked': False,
         'astAnalysis': ast_res,

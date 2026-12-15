@@ -51,6 +51,16 @@ class CellSizeLimitExceeded(Exception):
     pass
 
 
+class ConfigurationError(Exception):
+    """Raised when sandbox database identity or configuration is unsafe/invalid."""
+    pass
+
+
+class SecurityPolicyError(Exception):
+    """Raised when sandbox role isolation cannot be enforced."""
+    pass
+
+
 def get_db_connection_params() -> Dict[str, Any]:
     """Retrieves Postgres connection parameters from environment variables."""
     params = {
@@ -143,10 +153,17 @@ class SandboxedSqlRunner:
     governed by atomic slot leases and slot-dedicated execution identities.
     """
 
-    def __init__(self, job_id: str, timeout_seconds: int = 5, attempt_id: Optional[str] = None):
+    def __init__(
+        self,
+        job_id: str,
+        timeout_seconds: int = 5,
+        attempt_id: Optional[str] = None,
+        execution_profile: str = 'query_only',
+    ):
         self.job_id = str(job_id)
         self.attempt_id = attempt_id or str(int(time.time()))
         self.timeout_seconds = timeout_seconds
+        self.execution_profile = execution_profile if execution_profile in ('query_only', 'dml_sandbox', 'ddl_schema') else 'query_only'
         self.conn_params = get_db_connection_params()
         self.admin_conn = None
         self.slot_id: int = 1
@@ -157,15 +174,46 @@ class SandboxedSqlRunner:
         self.app_name: str = ""
         self.last_script_errors: List[str] = []
         self.repairs_applied: List[Dict[str, Any]] = []
+        self.db_identity: Dict[str, Any] = {}
 
     def __enter__(self):
         # 1. Establish administrative connection in autocommit mode for schema/lease management
         self.admin_conn = connect_postgres(self.conn_params, autocommit=True)
-        # 2. Acquire atomic slot lease (slots 1..MAX_CONCURRENT_SLOTS)
+        # 2. Verify actual runtime database identity (reject primary LMS application DB)
+        self._verify_runtime_database_identity()
+        # 3. Acquire atomic slot lease (slots 1..MAX_CONCURRENT_SLOTS)
         self._acquire_slot_lease()
-        # 3. Provision ephemeral schema and set role permissions
+        # 4. Provision ephemeral schema and set role permissions
         self._init_ephemeral_schema()
         return self
+
+    def _verify_runtime_database_identity(self):
+        """Verifies actual runtime Postgres identity and rejects primary LMS application DBs."""
+        if not self.admin_conn:
+            raise ConfigurationError("No administrative database connection available.")
+        with self.admin_conn.cursor() as cur:
+            cur.execute("SELECT current_database(), inet_server_addr()::text, current_user;")
+            row = cur.fetchone()
+            self.db_identity = {
+                'database': row[0] if row else None,
+                'server_addr': row[1] if row else None,
+                'admin_user': row[2] if row else None,
+            }
+            cur.execute(
+                """
+                SELECT table_name
+                FROM information_schema.tables
+                WHERE table_schema = 'public'
+                  AND table_name IN ('users', 'assignment_submissions', 'evaluation_results', 'college_assignments')
+                LIMIT 1;
+                """
+            )
+            lms_table = cur.fetchone()
+            if lms_table:
+                raise ConfigurationError(
+                    f"CONFIGURATION_ERROR: Refusing to run SQL sandbox against primary LMS database "
+                    f"(detected LMS table '{lms_table[0]}' in database '{self.db_identity['database']}')."
+                )
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         try:
@@ -252,7 +300,10 @@ class SandboxedSqlRunner:
                         END IF; 
                     END $$;
                 """)
-                cur.execute(f'GRANT USAGE, CREATE ON SCHEMA "{self.schema_name}" TO "{self.runner_role}";')
+                if self.execution_profile == 'ddl_schema':
+                    cur.execute(f'GRANT USAGE, CREATE ON SCHEMA "{self.schema_name}" TO "{self.runner_role}";')
+                else:
+                    cur.execute(f'GRANT USAGE ON SCHEMA "{self.schema_name}" TO "{self.runner_role}";')
                 try:
                     cur.execute(f'REVOKE ALL ON SCHEMA public FROM "{self.runner_role}";')
                 except Exception:
@@ -262,17 +313,37 @@ class SandboxedSqlRunner:
             logger.warning(f"Slot role provisioning notice: {role_init_err}")
 
     def _grant_schema_read_privileges(self, cur):
-        """Grants least-privilege SELECT/USAGE on fixture tables & sequences inside this ephemeral schema."""
-        for stmt in [
+        """Grants profile-scoped privileges inside this ephemeral schema (never database-level CREATE)."""
+        stmts = [
             f'GRANT USAGE ON SCHEMA "{self.schema_name}" TO "{self.runner_role}";',
             f'GRANT SELECT ON ALL TABLES IN SCHEMA "{self.schema_name}" TO "{self.runner_role}";',
             f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "{self.schema_name}" TO "{self.runner_role}";',
             f'ALTER DEFAULT PRIVILEGES IN SCHEMA "{self.schema_name}" GRANT SELECT ON TABLES TO "{self.runner_role}";',
-        ]:
+        ]
+        if self.execution_profile in ('dml_sandbox', 'ddl_schema'):
+            stmts.extend([
+                f'GRANT INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "{self.schema_name}" TO "{self.runner_role}";',
+                f'GRANT USAGE, UPDATE ON ALL SEQUENCES IN SCHEMA "{self.schema_name}" TO "{self.runner_role}";',
+            ])
+        for stmt in stmts:
             try:
                 cur.execute(stmt)
             except Exception:
                 pass
+
+    def _transfer_fixture_ownership(self, cur):
+        """Transfers ownership of fixture tables/sequences in the ephemeral schema to runner_role for DML/DDL profiles."""
+        if self.execution_profile not in ('dml_sandbox', 'ddl_schema') or not self.runner_role:
+            return
+        try:
+            cur.execute("SELECT tablename FROM pg_tables WHERE schemaname = %s;", (self.schema_name,))
+            for (tbl,) in cur.fetchall():
+                cur.execute(f'ALTER TABLE "{self.schema_name}"."{tbl}" OWNER TO "{self.runner_role}";')
+            cur.execute("SELECT sequencename FROM pg_sequences WHERE schemaname = %s;", (self.schema_name,))
+            for (seq,) in cur.fetchall():
+                cur.execute(f'ALTER SEQUENCE "{self.schema_name}"."{seq}" OWNER TO "{self.runner_role}";')
+        except Exception as own_err:
+            logger.warning(f"Fixture ownership transfer notice: {own_err}")
 
     def _teardown_ephemeral_schema(self):
         """Unconditionally drops the ephemeral schema CASCADE on the autocommit admin connection."""
@@ -354,6 +425,7 @@ class SandboxedSqlRunner:
                             except Exception:
                                 pass
             self._grant_schema_read_privileges(cur)
+            self._transfer_fixture_ownership(cur)
 
     def _enter_student_role(self, cur) -> bool:
         """Switches session to the restricted slot role and verifies current_user."""
@@ -407,7 +479,7 @@ class SandboxedSqlRunner:
             with self.admin_conn.cursor() as cur:
                 # 1. Enforce strict session resource constraints: search_path puts pg_temp last to prevent shadowing
                 cur.execute(f'SET search_path TO "{self.schema_name}", pg_catalog, pg_temp;')
-                self._apply_resource_limits(cur, read_only=is_student)
+                self._apply_resource_limits(cur, read_only=(is_student and self.execution_profile == 'query_only'))
                 role_set = self._enter_student_role(cur) if is_student else False
 
                 # 2. Execute query (strip public. prefixes so student queries target ephemeral schema)
@@ -595,7 +667,6 @@ class SandboxedSqlRunner:
                                     'repaired_statement': repaired_stmt.strip(),
                                     'error': str(stmt_err).strip(),
                                     'description': repair_desc,
-                                    'score_factor': 0.67  # Standard pedagogical deduction: ~33% penalty on flawed statement
                                 })
                                 notice_msg = f"Auto-repaired syntax error on {target_table or 'statement'}: {repair_desc}"
                                 if notice_msg not in self.last_script_errors and len(self.last_script_errors) < 20:

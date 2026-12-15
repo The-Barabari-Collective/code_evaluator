@@ -35,6 +35,7 @@ scripts/verify-sql-sandbox.mjs
 scripts/test-visual-style-checks.mjs
 scripts/test-visual-evaluator-end-to-end.mjs
 scripts/test-behavior-and-viewport.mjs
+evaluators/sql/engine/test_13_senior_cases.py
 test/
 
 # Guidance, information, and audit markdown files

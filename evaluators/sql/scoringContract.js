@@ -37,6 +37,15 @@ export function validateRubricSum(rubric, expectedTotal = 100) {
 }
 
 function evaluateAssertionsForCriterion(criterion, linkedTests) {
+  if (String(criterion.scoring_policy || '').toUpperCase() === 'MANUAL_REVIEW') {
+    return {
+      status: 'MANUAL_REVIEW',
+      earnedSubunits: null,
+      evidence: [],
+      deductionReasons: ['Explicitly marked for manual facilitator review.'],
+    };
+  }
+
   if (!linkedTests || linkedTests.length === 0) {
     return {
       status: 'MANUAL_REVIEW_REQUIRED',
@@ -46,9 +55,24 @@ function evaluateAssertionsForCriterion(criterion, linkedTests) {
     };
   }
 
+  const applicableTests = linkedTests.filter((t) => t.applicability !== 'NOT_APPLICABLE');
+  if (applicableTests.length === 0) {
+    return {
+      status: 'NOT_APPLICABLE',
+      earnedSubunits: toSubunits(criterion.max_marks),
+      evidence: ['Not applicable to this assignment; full criterion credit preserved.'],
+      deductionReasons: [],
+    };
+  }
+
   // If any linked test hit infra/config error or was skipped, do not fabricate a 0 score
-  const errored = linkedTests.filter((t) => t.status === 'ERROR' || t.mismatchDetails?.error === 'EVALUATION_CONFIGURATION_ERROR' || t.mismatchDetails?.error === 'EVALUATION_INFRA_ERROR');
-  if (errored.length > 0 && errored.length === linkedTests.length) {
+  const errored = applicableTests.filter((t) =>
+    t.status === 'ERROR' ||
+    t.mismatchDetails?.error === 'EVALUATION_CONFIGURATION_ERROR' ||
+    t.mismatchDetails?.error === 'EVALUATION_INFRA_ERROR' ||
+    t.mismatchDetails?.error === 'EVALUATION_SECURITY_POLICY_ERROR'
+  );
+  if (errored.length > 0 && errored.length === applicableTests.length) {
     return {
       status: 'ERROR',
       earnedSubunits: null,
@@ -61,7 +85,7 @@ function evaluateAssertionsForCriterion(criterion, linkedTests) {
   const policy = criterion.scoring_policy || 'weighted_assertions';
   const assertions = [];
 
-  for (const t of linkedTests) {
+  for (const t of applicableTests) {
     if (Array.isArray(t.assertions) && t.assertions.length > 0) {
       for (const a of t.assertions) {
         assertions.push({
@@ -145,6 +169,20 @@ export function evaluateScoringContract(rubric, engineResult, opts = {}) {
     };
   }
 
+  if (criteria.length > 0 && !opts.legacyScoring && !opts.scaleLegacyTo100) {
+    const sumCheck = validateRubricSum(rubric, 100);
+    if (!sumCheck.valid) {
+      return {
+        contract_version: '2.0',
+        evaluation_status: 'EVALUATION_ERROR',
+        error_category: 'CONFIGURATION',
+        error: sumCheck.error,
+        final_score: null,
+        criteria_results: [],
+      };
+    }
+  }
+
   // Handle legacy 130-point rubrics via explicit pre-grading scaling only when requested
   const rawTotalSub = criteria.reduce((s, c) => s + toSubunits(c.max_marks ?? c.weight ?? 0), 0);
   const shouldScale = Boolean(opts.scaleLegacyTo100 && rawTotalSub > 0 && rawTotalSub !== toSubunits(100));
@@ -221,6 +259,16 @@ export function evaluateScoringContract(rubric, engineResult, opts = {}) {
       evidence: evalOut.evidence,
       deduction_reasons: evalOut.deductionReasons,
     });
+  }
+
+  const allErrored = criteriaResults.length > 0 && criteriaResults.every((c) => c.status === 'ERROR');
+  if (allErrored) {
+    return {
+      contract_version: '2.0',
+      evaluation_status: 'EVALUATION_ERROR',
+      final_score: null,
+      criteria_results: criteriaResults,
+    };
   }
 
   return {

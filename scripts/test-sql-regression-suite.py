@@ -232,8 +232,8 @@ def run_positive_tolerance_tests():
         enforce_order=True
     )
     record_result(
-        "Projection tolerance: SELECT * extra column awards calibrated 85% credit",
-        res_star['passed'] is True and res_star['score_factor'] == 0.85,
+        "Projection tolerance: SELECT * extra column awards 1.0 under non-strict projection (no arbitrary 0.85 multiplier)",
+        res_star['passed'] is True and res_star['score_factor'] == 1.0,
         f"Score: {res_star['score_factor']}"
     )
 
@@ -242,8 +242,8 @@ def run_positive_tolerance_tests():
     exp_full = [(1,), (2,), (3,), (4,), (5,)]
     res_part = compare_query_results(act_subset, exp_full, enforce_order=False)
     record_result(
-        "Row subset partial credit: 3/5 rows awards 0.60 score factor",
-        res_part['passed'] is False and res_part['score_factor'] == 0.6,
+        "Row subset mismatch: 3/5 rows fails cleanly with 0.0 score factor (no arbitrary multiplier)",
+        res_part['passed'] is False and res_part['score_factor'] == 0.0,
         f"Score factor: {res_part['score_factor']}"
     )
 

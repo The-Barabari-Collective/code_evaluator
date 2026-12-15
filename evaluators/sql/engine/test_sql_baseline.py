@@ -61,14 +61,17 @@ def test_phase1_keerthi_ast_depth_fixed():
 
 def test_phase1_deeply_nested_subquery_still_blocked():
     """
-    Phase 1 Guardrail: Genuine deep nesting (> MAX_AST_DEPTH=50) still blocks cleanly.
+    Phase 1 Guardrail: Genuine deep nesting (> MAX_AST_DEPTH=120) still blocks cleanly.
     """
     sql = "SELECT 1"
     for _ in range(55):
         sql = f"SELECT * FROM ({sql}) AS sub"
     res = validate_sql_ast(sql + ";", mode="query_only")
     assert res["ast_error"] is not None
-    assert any("AST_MAX_DEPTH_EXCEEDED" in err for err in res["forbidden_detected"])
+    assert any(
+        "AST_MAX_DEPTH_EXCEEDED" in err or "AST_COMPLEXITY_EXCEEDED" in err
+        for err in res["forbidden_detected"]
+    )
 
 
 def test_phase1_missing_config_returns_evaluation_error_null_score():

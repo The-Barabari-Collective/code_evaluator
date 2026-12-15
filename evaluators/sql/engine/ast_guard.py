@@ -25,7 +25,7 @@ except ImportError:
 
 # Resource Limits for AST parsing
 MAX_SQL_CHARACTERS = 200_000
-MAX_AST_DEPTH = 50
+MAX_AST_DEPTH = 120
 MAX_AST_NODES = 2_500
 
 # High-risk functions and administrative keywords that must never be executed by students
@@ -221,35 +221,69 @@ def validate_sql_ast(
         detected_forbidden.append(f"MULTIPLE_STATEMENTS_DETECTED: Found {len(statements)} statements; single query expected.")
 
     total_nodes = 0
+    blocked_tables: Set[str] = set()
+    statement_guards: List[Dict[str, Any]] = []
+    transaction_policy = str(manifest.get('transactionPolicy', 'block')).lower()
 
-    for stmt in statements:
+    for idx, stmt in enumerate(statements):
         stmt_class = stmt.__class__.__name__.replace('Exp', '')
         statement_types.append(stmt_class)
+        stmt_forbidden: List[str] = []
+        stmt_tables: Set[str] = set()
 
-        # Complexity check
-        node_count = sum(1 for _ in stmt.walk())
+        # Exclude INSERT VALUES tuples from AST node budget so large seed blocks pass cleanly
+        if isinstance(stmt, exp.Insert):
+            node_count = sum(1 for n in stmt.walk() if not isinstance(n, (exp.Values, exp.Tuple)))
+        else:
+            node_count = sum(1 for _ in stmt.walk())
         total_nodes += node_count
         if total_nodes > MAX_AST_NODES:
             detected_forbidden.append(f"AST_COMPLEXITY_EXCEEDED: Statement tree exceeds {MAX_AST_NODES} nodes.")
+            statement_guards.append({'index': idx, 'type': stmt_class, 'status': 'BLOCKED', 'reasons': ['AST_COMPLEXITY_EXCEEDED']})
             break
 
         # Rule 2: Strict Root-Statement Allowlist
         if mode == 'query_only':
             if not isinstance(stmt, (exp.Select, exp.Union, exp.Intersect, exp.Except)):
-                # If submission contains valid SELECT statements, allow harmless DDL/DML scratchpad setup (CREATE, INSERT, UPDATE, DELETE)
                 if has_select and isinstance(stmt, (exp.Create, exp.Insert, exp.Update, exp.Delete)):
-                    pass  # Harmless scratchpad table/data setup used by students for local testing
+                    pass
                 elif isinstance(stmt, (exp.Column, exp.Literal, exp.Identifier, exp.Var, exp.Anonymous, getattr(exp, 'Semicolon', exp.Expression))):
-                    pass  # Stray orphan token / trailing semicolon / typo, not a security exploit
+                    pass
                 else:
-                    detected_forbidden.append(
+                    stmt_forbidden.append(
                         f"DISALLOWED_ROOT_STATEMENT: {stmt_class} is not permitted in query-only mode. Only SELECT queries are allowed."
                     )
         elif mode == 'script':
-            _validate_script_mode_statement(stmt, stmt_class, detected_forbidden)
+            _validate_script_mode_statement(stmt, stmt_class, stmt_forbidden)
 
         # Rule 3: Deep Subtree Recursive Inspection
-        _inspect_subtree_recursively(stmt, mode, detected_forbidden, tables_referenced)
+        _inspect_subtree_recursively(stmt, mode, stmt_forbidden, stmt_tables, transaction_policy=transaction_policy)
+        tables_referenced.update(stmt_tables)
+
+        # Dependency tracking: if this statement is skipped/prohibited, mark its target tables blocked for dependents
+        stmt_writes = {
+            t.this.name.lower() for t in [stmt.find(exp.Table)]
+            if t is not None and isinstance(stmt, (exp.Create, exp.Insert, exp.Update, exp.Delete, exp.Alter, exp.Drop))
+            and getattr(t, 'this', None) and getattr(t.this, 'name', None)
+        }
+        if stmt_forbidden:
+            is_benign_use = isinstance(stmt, getattr(exp, 'Use', exp.Expression)) or stmt_class.lower() == 'use'
+            if mode == 'script' and is_benign_use:
+                blocked_tables.update(stmt_writes)
+                statement_guards.append({'index': idx, 'type': stmt_class, 'status': 'SKIPPED', 'reasons': stmt_forbidden})
+            else:
+                blocked_tables.update(stmt_writes)
+                statement_guards.append({'index': idx, 'type': stmt_class, 'status': 'SKIPPED', 'reasons': stmt_forbidden})
+                detected_forbidden.extend(stmt_forbidden)
+        elif blocked_tables & stmt_tables:
+            statement_guards.append({
+                'index': idx,
+                'type': stmt_class,
+                'status': 'BLOCKED',
+                'reasons': [f"Dependent on skipped/prohibited table(s): {sorted(blocked_tables & stmt_tables)}"],
+            })
+        else:
+            statement_guards.append({'index': idx, 'type': stmt_class, 'status': 'ALLOWED', 'reasons': []})
 
     # Check required clauses
     checked_clauses: Dict[str, bool] = {}
@@ -265,6 +299,7 @@ def validate_sql_ast(
         'required_clauses_checked': checked_clauses,
         'ast_error': None if is_valid else f"AST Policy violations: {'; '.join(detected_forbidden)}",
         'partial_syntax_errors': partial_syntax_errors,
+        'statement_guards': statement_guards,
         'tables_referenced': sorted(list(tables_referenced))
     }
 
@@ -278,8 +313,8 @@ def _validate_script_mode_statement(
     # Permitted DDL/DML statement classes
     if isinstance(stmt, exp.Create):
         target_kind = str(stmt.args.get('kind', '')).upper()
-        # Only TABLE, VIEW, INDEX, TYPE, SEQUENCE, DATABASE allowed (CREATE DATABASE is safely skipped at execution)
-        if target_kind not in ('TABLE', 'VIEW', 'INDEX', 'TYPE', 'SEQUENCE', 'DATABASE'):
+        # Only TABLE, VIEW, INDEX, TYPE, SEQUENCE, DATABASE, SCHEMA allowed (CREATE DATABASE/SCHEMA are safely scoped to isolated schema)
+        if target_kind not in ('TABLE', 'VIEW', 'INDEX', 'TYPE', 'SEQUENCE', 'DATABASE', 'SCHEMA'):
             detected_forbidden.append(
                 f"DISALLOWED_CREATE_OBJECT: 'CREATE {target_kind or stmt_class}' is prohibited. Only CREATE TABLE/VIEW/INDEX/TYPE/SEQUENCE are permitted."
             )
@@ -357,7 +392,8 @@ def _inspect_subtree_recursively(
     stmt: exp.Expression,
     mode: str,
     detected_forbidden: List[str],
-    tables_referenced: Set[str]
+    tables_referenced: Set[str],
+    transaction_policy: str = 'block',
 ) -> None:
     """Walks the full AST subtree to catch nested write operations, locks, and unsafe functions."""
     tree_depth = _compute_ast_depth(stmt)
@@ -367,14 +403,14 @@ def _inspect_subtree_recursively(
 
     for node in stmt.walk():
 
-        # Disallow transaction nodes anywhere in tree
+        # Disallow transaction nodes unless explicit transactionPolicy='allow'
         is_transaction = (
             (hasattr(exp, 'Transaction') and isinstance(node, getattr(exp, 'Transaction'))) or
             (hasattr(exp, 'Commit') and isinstance(node, getattr(exp, 'Commit'))) or
             (hasattr(exp, 'Rollback') and isinstance(node, getattr(exp, 'Rollback'))) or
             node.__class__.__name__.lower() in ('transaction', 'commit', 'rollback')
         )
-        if is_transaction:
+        if is_transaction and transaction_policy != 'allow':
             detected_forbidden.append("TRANSACTION_CONTROL_PROHIBITED: Transaction statements are not permitted.")
 
         # Disallow EXPLAIN and EXPLAIN ANALYZE in query_only mode (permitted in script mode for index/performance labs)
@@ -410,8 +446,8 @@ def _inspect_subtree_recursively(
                 if schema_name.startswith('eval_slot_') and mode == 'script':
                     detected_forbidden.append(f"CROSS_SCHEMA_ESCAPE_PROHIBITED: Explicit qualification with schema '{schema_name}' is not permitted.")
 
-        # Callable Function Whitelist Verification (skip SQL operators/connectors like AND, OR, +, =, CASE)
-        if isinstance(node, (exp.Anonymous, exp.Func)) and not isinstance(node, (exp.Binary, exp.Connector, exp.Case)):
+        # Callable Function Whitelist Verification (skip SQL operators/connectors like AND, OR, +, =, CASE/IF)
+        if isinstance(node, (exp.Anonymous, exp.Func)) and not isinstance(node, (exp.Binary, exp.Connector, exp.Case, exp.If)):
             if isinstance(node, exp.Anonymous):
                 func_name = str(node.this or '').strip().lower()
             else:

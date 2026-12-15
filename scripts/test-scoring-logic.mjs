@@ -47,9 +47,9 @@ console.log("--- Scoring Logic Unit Tests ---\n");
     computeSqlFinalScore({ deterministicScore: 72, pedagogicalScore: 60, hasTestResults: true, policyBlocked: false }) === 72
   );
   ok(
-    "SQL deterministicScore === 0 with pedagogicalScore awards capped partial credit for genuine effort",
-    computeSqlFinalScore({ deterministicScore: 0, pedagogicalScore: 65, hasTestResults: true, policyBlocked: false }) === 65 &&
-    computeSqlFinalScore({ deterministicScore: 0, pedagogicalScore: 95, hasTestResults: true, policyBlocked: false }) === 70
+    "SQL deterministicScore === 0 stays 0 regardless of pedagogicalScore (Option A: AI cannot alter grades)",
+    computeSqlFinalScore({ deterministicScore: 0, pedagogicalScore: 65, hasTestResults: true, policyBlocked: false }) === 0 &&
+    computeSqlFinalScore({ deterministicScore: 0, pedagogicalScore: 95, hasTestResults: true, policyBlocked: false }) === 0
   );
   ok(
     "SQL deterministicScore === 0 with policyBlocked stays 0",
