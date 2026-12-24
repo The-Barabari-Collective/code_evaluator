@@ -110,12 +110,9 @@ export async function initializeFullstackWorker() {
         prefix: process.env.QUEUE_PREFIX || 'local',
         concurrency: config.concurrency,
         drainDelay: 5,
-        settings: {
-          maxStalledCount: 3,
-          stalledInterval: 10000,
-          lockDuration: 60000,
-          lockRenewTime: 20000
-        }
+        maxStalledCount: 3,
+        stalledInterval: 30000,
+        lockDuration: 300000
       }
     );
 
