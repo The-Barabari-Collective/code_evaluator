@@ -207,12 +207,9 @@ export async function initializeJsWorker() {
         prefix: process.env.QUEUE_PREFIX || 'local',
         concurrency: Math.max(config.concurrency || 4, 4),
         drainDelay: 5,
-        settings: {
-          maxStalledCount: 3,
-          stalledInterval: 30000,
-          lockDuration: 180000,
-          lockRenewTime: 30000
-        }
+        maxStalledCount: 3,
+        stalledInterval: 30000,
+        lockDuration: 180000
       }
     );
 

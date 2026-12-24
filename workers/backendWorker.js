@@ -113,12 +113,9 @@ export async function initializeBackendWorker() {
         prefix: process.env.QUEUE_PREFIX || 'local',
         concurrency: config.concurrency,
         drainDelay: 5,
-        settings: {
-          maxStalledCount: 3,
-          stalledInterval: 30000,
-          lockDuration: 180000,
-          lockRenewTime: 30000
-        }
+        maxStalledCount: 3,
+        stalledInterval: 30000,
+        lockDuration: 180000
       }
     );
 

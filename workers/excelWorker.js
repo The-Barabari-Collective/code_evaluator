@@ -55,12 +55,9 @@ export async function initializeExcelWorker() {
         prefix: process.env.QUEUE_PREFIX || 'local',
         concurrency: effectiveConcurrency,
         drainDelay: 5,
-        settings: {
-          maxStalledCount: 3,
-          stalledInterval: 30000,
-          lockDuration: 180000,
-          lockRenewTime: 30000
-        }
+        maxStalledCount: 3,
+        stalledInterval: 30000,
+        lockDuration: 180000
       }
     );
 
