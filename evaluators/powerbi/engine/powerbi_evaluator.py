@@ -728,21 +728,22 @@ def extract_reference_pack_from_pbix(payload: Dict[str, Any]) -> Dict[str, Any]:
     ]
 
     kpis: Dict[str, Any] = {}
-    eng = DaxEngine(t_map, rels, m_map)
-    for m_name, m_expr in m_map.items():
-        try:
-            kpis[m_name] = eng.evaluate_measure(m_expr, None)
-        except Exception:
-            pass
+    if not any(t.get("full_rows_truncated") for t in tables):
+        eng = DaxEngine(t_map, rels, m_map)
+        for m_name, m_expr in m_map.items():
+            try:
+                kpis[m_name] = eng.evaluate_measure(m_expr, None)
+            except Exception:
+                pass
 
-    for tc in test_cases:
-        if isinstance(tc, dict) and tc.get("measureName") and tc.get("filterContext"):
-            m_name = str(tc["measureName"])
-            if m_name in m_map:
-                try:
-                    kpis[f"{m_name}::{json.dumps(tc['filterContext'], sort_keys=True)}"] = eng.evaluate_measure(m_map[m_name], tc["filterContext"])
-                except Exception:
-                    pass
+        for tc in test_cases:
+            if isinstance(tc, dict) and tc.get("measureName") and tc.get("filterContext"):
+                m_name = str(tc["measureName"])
+                if m_name in m_map:
+                    try:
+                        kpis[f"{m_name}::{json.dumps(tc['filterContext'], sort_keys=True)}"] = eng.evaluate_measure(m_map[m_name], tc["filterContext"])
+                    except Exception:
+                        pass
 
     digest = hashlib.sha256(json.dumps({"expectedOutputs": expected_outputs, "kpis": kpis}, sort_keys=True, default=str).encode("utf-8")).hexdigest()
     return {
