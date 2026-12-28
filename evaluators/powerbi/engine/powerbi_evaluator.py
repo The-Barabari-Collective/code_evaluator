@@ -280,6 +280,9 @@ def _eval_report_visual_check(tc: Dict[str, Any], evidence: Dict[str, Any]) -> D
         target_pages = p_match
         scoped_visuals = [v for p in p_match for v in (p.get("visuals") or [])]
 
+    if str(tc.get("test_type") or "").upper() in ("CONDITIONAL_FORMATTING", "DRILL_THROUGH") and rep.get("report_format") == "PBIR_FOLDER":
+        return {"result_level": "UNABLE_TO_VERIFY", "reason": f"{tc.get('test_type')} metadata is not extracted for PBIR_FOLDER reports; routed to facilitator review."}
+
     if str(tc.get("test_type") or "").upper() == "DRILL_THROUGH":
         tp = target_pages[0] if target_pages else {}
         if tc.get("expectHidden") and tp.get("visibility") != "HIDDEN":
@@ -334,7 +337,7 @@ def _eval_report_visual_check(tc: Dict[str, Any], evidence: Dict[str, Any]) -> D
     return {"result_level": "FULLY_CORRECT", "reason": f"Report visual '{tc.get('visualType')}' and bindings verified."}
 
 
-def _eval_continuous_calendar_check(tc: Dict[str, Any], evidence: Dict[str, Any]) -> Dict[str, Any]:
+def _eval_continuous_calendar_check(tc: Dict[str, Any], evidence: Dict[str, Any], full_tables: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     """A06 continuous calendar check: min/max, gap days, duplicates, full-year policy, fact date coverage."""
     if evidence.get("model_status") != "EXTRACTED":
         return {"result_level": "UNABLE_TO_VERIFY", "reason": "Calendar table unavailable."}
@@ -342,8 +345,10 @@ def _eval_continuous_calendar_check(tc: Dict[str, Any], evidence: Dict[str, Any]
     cal_tbl = _find_table(tables, tc.get("calendarTable") or "Calendar_Dimension", tc.get("expectedColumns"))
     if not cal_tbl:
         return {"result_level": "NOT_ATTEMPTED", "reason": f"Calendar table '{tc.get('calendarTable') or 'Calendar_Dimension'}' not found."}
+    if cal_tbl.get("full_rows_truncated"):
+        return {"result_level": "UNABLE_TO_VERIFY", "reason": "Calendar table exceeds in-memory row limit; requires Power BI Service."}
 
-    rows = cal_tbl.get("rows") or cal_tbl.get("sample_rows") or []
+    rows = (full_tables or {}).get(cal_tbl.get("table_name")) or cal_tbl.get("rows") or cal_tbl.get("sample_rows") or []
     date_col = (tc.get("dateColumn") or "Date").strip().lower()
     raw_dates = [_to_date({str(k).strip().lower(): v for k, v in r.items()}.get(date_col)) for r in rows]
     valid_dates = [d for d in raw_dates if d is not None]
@@ -366,9 +371,11 @@ def _eval_continuous_calendar_check(tc: Dict[str, Any], evidence: Dict[str, Any]
     if tc.get("factTable"):
         fact_tbl = _find_table(tables, tc["factTable"])
         if fact_tbl:
+            if fact_tbl.get("full_rows_truncated"):
+                return {"result_level": "UNABLE_TO_VERIFY", "reason": f"Fact table '{fact_tbl.get('table_name')}' exceeds in-memory row limit."}
             f_col = (tc.get("factDateColumn") or "Order_Date").strip().lower()
             cal_set = set(valid_dates)
-            f_rows = fact_tbl.get("rows") or fact_tbl.get("sample_rows") or []
+            f_rows = (full_tables or {}).get(fact_tbl.get("table_name")) or fact_tbl.get("rows") or fact_tbl.get("sample_rows") or []
             uncovered = [d for d in (_to_date({str(k).strip().lower(): v for k, v in r.items()}.get(f_col)) for r in f_rows) if d and d not in cal_set]
             if uncovered:
                 return {"result_level": "PARTIALLY_CORRECT", "reason": f"{len(uncovered)} fact transaction date(s) fall outside calendar range."}
@@ -437,7 +444,7 @@ def _eval_cardinality_check(tc: Dict[str, Any], evidence: Dict[str, Any]) -> Dic
     return {"result_level": "FULLY_CORRECT", "reason": "No unused high-cardinality GUID/hash columns found."}
 
 
-def _eval_rls_role_check(tc: Dict[str, Any], evidence: Dict[str, Any]) -> Dict[str, Any]:
+def _eval_rls_role_check(tc: Dict[str, Any], evidence: Dict[str, Any], full_tables: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
     if evidence.get("model_status") != "EXTRACTED":
         return {"result_level": "UNABLE_TO_VERIFY", "reason": "RLS roles unavailable from model."}
     roles = (evidence.get("model_evidence") or {}).get("rls_roles") or []
@@ -451,7 +458,9 @@ def _eval_rls_role_check(tc: Dict[str, Any], evidence: Dict[str, Any]) -> Dict[s
 
     if tc.get("factTable") and (tc.get("expectedFactRows") is not None or tc.get("expectedSum") is not None):
         tables = (evidence.get("data_evidence") or {}).get("tables") or []
-        tables_by_name = {t["table_name"]: (t.get("rows") or t.get("sample_rows") or []) for t in tables if t.get("table_name")}
+        if any(t.get("full_rows_truncated") for t in tables):
+            return {"result_level": "UNABLE_TO_VERIFY", "reason": "Table exceeds in-memory row limit for RLS simulation; requires Power BI Service."}
+        tables_by_name = {t["table_name"]: ((full_tables or {}).get(t["table_name"]) or t.get("rows") or t.get("sample_rows") or []) for t in tables if t.get("table_name")}
         rels = (evidence.get("model_evidence") or {}).get("relationships") or []
         sim = simulate_static_rls(matched, tables_by_name, rels, tc["factTable"], sum_column=tc.get("sumColumn"))
         if sim.get("status") != "STATIC_SIMULATION_VERIFIED":
@@ -567,7 +576,7 @@ def evaluate_submission(payload: Dict[str, Any]) -> Dict[str, Any]:
         elif t_type == "DAX_FORMULA":
             res = _eval_dax_formula_check(tc, evidence)
         elif t_type == "CONTINUOUS_CALENDAR":
-            res = _eval_continuous_calendar_check(tc, evidence)
+            res = _eval_continuous_calendar_check(tc, evidence, full_tables)
         elif t_type == "PERFORMANCE_ANALYZER":
             res = _eval_performance_analyzer_check(tc, payload)
         elif t_type == "CARDINALITY_CHECK":
@@ -582,27 +591,30 @@ def evaluate_submission(payload: Dict[str, Any]) -> Dict[str, Any]:
             elif tc.get("usePythonDaxFallback") and tc.get("measureName"):
                 # Restricted Python AST DAX fallback evaluating student's actual formula
                 tables = (evidence.get("data_evidence") or {}).get("tables") or []
-                t_map = {t["table_name"]: (full_tables.get(t["table_name"]) or t.get("rows") or t.get("sample_rows") or []) for t in tables if t.get("table_name")}
-                m_list = (evidence.get("dax_evidence") or {}).get("measures") or []
-                m_map = {str(m.get("Name") or m.get("MeasureName")): str(m.get("Expression") or "") for m in m_list}
-                rels = (evidence.get("model_evidence") or {}).get("relationships") or []
-                target_m = _find_measure(m_list, tc["measureName"], tc.get("formulaHints"))
-                if not target_m:
-                    res = {"result_level": "NOT_ATTEMPTED", "reason": f"Measure '{tc['measureName']}' not found in model."}
+                if any(t.get("full_rows_truncated") for t in tables):
+                    res = {"result_level": "UNABLE_TO_VERIFY", "reason": "Table exceeds in-memory Python DAX limit; requires Power BI Service."}
                 else:
-                    try:
-                        eng = DaxEngine(t_map, rels, m_map)
-                        val = eng.evaluate_measure(str(target_m.get("Expression") or ""), tc.get("filterContext"))
-                        ok, msg = compare_numeric_values(val, tc.get("expectedValue"), bool(tc.get("allowBlankAsZero")))
-                        res = {"result_level": "FULLY_CORRECT" if ok else "INCORRECT", "reason": f"[Python AST DAX] {msg}", "actual": val, "expected": tc.get("expectedValue"), "execution_route": "PYTHON_AST_FALLBACK"}
-                    except UnsupportedDaxError as uerr:
-                        res = {"result_level": "UNABLE_TO_VERIFY", "reason": f"DAX outside Python fallback grammar: {uerr}"}
+                    t_map = {t["table_name"]: (full_tables.get(t["table_name"]) or t.get("rows") or t.get("sample_rows") or []) for t in tables if t.get("table_name")}
+                    m_list = (evidence.get("dax_evidence") or {}).get("measures") or []
+                    m_map = {str(m.get("Name") or m.get("MeasureName")): str(m.get("Expression") or "") for m in m_list}
+                    rels = (evidence.get("model_evidence") or {}).get("relationships") or []
+                    target_m = _find_measure(m_list, tc["measureName"], tc.get("formulaHints"))
+                    if not target_m:
+                        res = {"result_level": "NOT_ATTEMPTED", "reason": f"Measure '{tc['measureName']}' not found in model."}
+                    else:
+                        try:
+                            eng = DaxEngine(t_map, rels, m_map)
+                            val = eng.evaluate_measure(str(target_m.get("Expression") or ""), tc.get("filterContext"))
+                            ok, msg = compare_numeric_values(val, tc.get("expectedValue"), bool(tc.get("allowBlankAsZero")))
+                            res = {"result_level": "FULLY_CORRECT" if ok else "INCORRECT", "reason": f"[Python AST DAX] {msg}", "actual": val, "expected": tc.get("expectedValue"), "execution_route": "PYTHON_AST_FALLBACK"}
+                        except UnsupportedDaxError as uerr:
+                            res = {"result_level": "UNABLE_TO_VERIFY", "reason": f"DAX outside Python fallback grammar: {uerr}"}
             else:
                 res = {"result_level": "UNABLE_TO_VERIFY", "reason": ex.get("reason") or "DAX execution unavailable."}
         elif t_type in ("REPORT_VISUAL", "SLICER", "CONDITIONAL_FORMATTING", "DRILL_THROUGH"):
             res = _eval_report_visual_check(tc, evidence)
         elif t_type == "RLS_ROLE":
-            res = _eval_rls_role_check(tc, evidence)
+            res = _eval_rls_role_check(tc, evidence, full_tables)
         elif t_type == "ANSWER_FIELD":
             res = _eval_answer_field_check(tc, answer_fields)
         elif t_type in ("SCREENSHOT_REVIEW", "SERVICE_EVIDENCE"):

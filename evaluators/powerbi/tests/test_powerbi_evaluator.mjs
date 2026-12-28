@@ -309,6 +309,14 @@ async function runTests() {
   assert(edgePy.stdout.includes('EDGE_OK'));
   console.log('✅ Same-table RLS, CF numeric boundary (15 vs 0.15), and ftp:// rejection verified');
 
+  // 15. PBIR_FOLDER CF/DrillThrough -> UNABLE_TO_VERIFY, full_tables in RLS/Calendar, worst-rank multi-screenshot
+  const p5Check = await execFileP('python', [
+    '-c',
+    `import sys, tempfile, os; from PIL import Image, ImageDraw; sys.path.insert(0, 'evaluators/powerbi/engine'); import powerbi_evaluator as pe, visual_evidence_evaluator as ve; pbir = pe._eval_report_visual_check({'test_type': 'CONDITIONAL_FORMATTING', 'visualType': 'card'}, {'report_evidence': {'status': 'EXTRACTED', 'report_format': 'PBIR_FOLDER', 'pages': []}}); assert pbir['result_level'] == 'UNABLE_TO_VERIFY', pbir; d = tempfile.mkdtemp(); p1 = os.path.join(d, '1.png'); p2 = os.path.join(d, '2.png'); [ (im := Image.new('RGB', (250,150), 'white'), ImageDraw.Draw(im).rectangle([20,20,120,120], fill=c), im.save(p)) for p, c in [(p1, 'red'), (p2, 'blue')] ]; lvls = iter(['FULLY_CORRECT', 'INCORRECT']); res = ve.evaluate_visual_evidence({'criterion': 'PQ', 'description': 'power query'}, [p1, p2], {}, vision_fn=lambda _: {'candidate_result_level': next(lvls), 'reason': 'ok', 'findings': []}); assert res['candidate_result_level'] == 'INCORRECT', res; print('P5_OK')`
+  ]);
+  assert(p5Check.stdout.includes('P5_OK'));
+  console.log('✅ PBIR_FOLDER safe fallback & worst-rank multi-screenshot aggregation verified');
+
   console.log('ALL POWERBI TESTS PASSED');
   process.exit(0);
 }

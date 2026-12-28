@@ -287,15 +287,21 @@ def evaluate_visual_evidence(
                     "pbix_page_metadata": item_page,
                 }))
             primary = assessments[0]
+            rank = {"INCORRECT": 1, "PARTIALLY_CORRECT": 2, "MOSTLY_CORRECT": 3, "FULLY_CORRECT": 4, "UNABLE_TO_VERIFY": 5}
+            worst_level = min(
+                (str(a.get("candidate_result_level") or "UNABLE_TO_VERIFY").upper() for a in assessments),
+                key=lambda lvl: rank.get(lvl, 5),
+            )
             all_findings = [f for a in assessments for f in (a.get("findings") or [])]
             combined_reason = " | ".join(a.get("reason") for a in assessments if a.get("reason"))
             return {
                 "result_level": "UNABLE_TO_VERIFY",
                 "evidence_kind": evidence_kind,
-                "candidate_result_level": primary.get("candidate_result_level"),
+                "candidate_result_level": worst_level,
                 "reason": combined_reason or "Vision AI candidate assessment awaits facilitator confirmation.",
                 "vision_assessment": {
                     **primary,
+                    "candidate_result_level": worst_level,
                     "findings": all_findings,
                     "screenshots_reviewed": len(assessments),
                     "assessments": assessments,

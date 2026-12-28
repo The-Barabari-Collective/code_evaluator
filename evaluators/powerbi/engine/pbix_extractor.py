@@ -23,6 +23,7 @@ MAX_FILE_SIZE_BYTES = int(os.environ.get("POWERBI_MAX_FILE_BYTES", 100 * 1024 * 
 MAX_UNCOMPRESSED_BYTES = int(os.environ.get("POWERBI_MAX_UNZIP_BYTES", 300 * 1024 * 1024))
 MAX_COMPRESSION_RATIO = 100
 MAX_SAMPLE_ROWS = 50
+MAX_FULL_ROWS = int(os.environ.get("POWERBI_MAX_FULL_ROWS", 100000))
 
 
 def _decode_json_bytes(raw: bytes) -> Optional[Any]:
@@ -395,7 +396,10 @@ def extract_pbix(
                         t_info["sample_rows"] = _df_to_records(df, max_rows=MAX_SAMPLE_ROWS)
                         t_info["rows"] = _df_to_records(df, max_rows=5000)
                         if keep_full_rows:
-                            full_tables[t_name] = _df_to_records(df, max_rows=None)
+                            if df is not None and len(df) > MAX_FULL_ROWS:
+                                t_info["full_rows_truncated"] = True
+                            else:
+                                full_tables[t_name] = _df_to_records(df, max_rows=None)
                         t_info["null_counts"] = {str(k): int(v) for k, v in df.isna().sum().items()} if df is not None else {}
                         t_info["duplicate_rows"] = int(df.duplicated().sum()) if df is not None else 0
                         del df
