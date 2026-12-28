@@ -2,6 +2,7 @@
 
 import { routeEvaluation } from '../router/evaluationRouter.js';
 import logger from '../config/logger.js';
+import { extractPowerBiReferencePack, evaluatePowerBiSubmission } from '../evaluators/powerbi/evaluatorService.js';
 import {
   assertSafeUrl,
   assertUrlSyntax,
@@ -232,6 +233,37 @@ async function validateExcelPayload(payload) {
  * and that the manifest structure is present with valid test cases.
  * @throws {ValidationError} When required SQL fields are missing or malformed.
  */
+export function validatePowerBiPayload(payload) {
+  const urls = [];
+  if (Array.isArray(payload.submissions) && payload.submissions.length > 0) {
+    if (payload.submissions.length > 100) {
+      throw new ValidationError('submissions array exceeds maximum batch size of 100');
+    }
+    for (const s of payload.submissions) {
+      if (!s || typeof s !== 'object') {
+        throw new ValidationError('Each submission in submissions must be an object');
+      }
+      const u = s.fileUrl || s.submission_file_url || s.filePath || s.submission_link;
+      if (u && typeof u === 'string') urls.push(u.trim());
+    }
+  } else {
+    const single = payload.fileUrl || payload.submission_file_url || payload.filePath || payload.submission_link;
+    if (!single || typeof single !== 'string' || !single.trim()) {
+      throw new ValidationError('fileUrl or submission_link (.pbix or Google Drive) is required for powerbi evaluation');
+    }
+    urls.push(single.trim());
+  }
+
+  for (const u of urls) {
+    if (u.includes('://') || u.startsWith('http://') || u.startsWith('https://')) {
+      assertUrlSyntax(u);
+    }
+  }
+  if (payload.rubric) {
+    validateRubricCriteria(payload.rubric);
+  }
+}
+
 export function validateSqlPayload(payload) {
   // Normalize root-level single submission if sent without submissions array
   if (!Array.isArray(payload.submissions) && (payload.submissionId || payload.fileUrl || payload.sqlText)) {
@@ -328,6 +360,8 @@ export async function evaluate(req, res) {
       await validateExcelPayload(payload);
     } else if (payload.type === 'sql') {
       validateSqlPayload(payload);
+    } else if (payload.type === 'powerbi') {
+      validatePowerBiPayload(payload);
     }
 
     const jobs = await routeEvaluation(payload);
@@ -365,5 +399,55 @@ export async function evaluate(req, res) {
 
     logger.error('Evaluation error:', err);
     return res.status(500).json({ success: false, error: err.message });
+  }
+}
+
+export async function extractPowerBiReferencePackHandler(req, res) {
+  try {
+    const referenceUrl = String(req.body?.referenceUrl || '').trim();
+    if (!referenceUrl) {
+      return res.status(400).json({ success: false, approved: false, stage_b_status: 'FIX_THE_PACK', error: 'referenceUrl is required' });
+    }
+    assertUrlSyntax(referenceUrl);
+    const pack = await extractPowerBiReferencePack(referenceUrl, req.body?.testCases || []);
+    if (!pack?.approved) {
+      return res.status(400).json({ success: false, ...pack });
+    }
+    return res.json({ success: true, referencePack: pack });
+  } catch (err) {
+    return res.status(400).json({ success: false, approved: false, stage_b_status: 'FIX_THE_PACK', error: err.message });
+  }
+}
+
+export async function dryRunPowerBiHandler(req, res) {
+  try {
+    const samples = Array.isArray(req.body?.samples) ? req.body.samples.slice(0, 3) : [];
+    if (samples.length === 0) {
+      return res.status(400).json({ success: false, error: 'At least 1 sample (.pbix URL) is required for dry run.' });
+    }
+    const { rubric, manifest, batchNotApplicableIds } = req.body || {};
+    const results = [];
+    for (let i = 0; i < samples.length; i++) {
+      const s = samples[i];
+      const fileUrl = String(s?.fileUrl || s?.submission_link || '').trim();
+      if (!fileUrl) continue;
+      assertUrlSyntax(fileUrl);
+      const out = await evaluatePowerBiSubmission(
+        {
+          fileUrl,
+          submission_link: fileUrl,
+          screenshots: s?.screenshots || [],
+          rubric,
+          manifest,
+          batchNotApplicableIds,
+          bypassCache: true,
+        },
+        `dry_run_${Date.now()}_${i}`
+      );
+      results.push({ label: s?.label || `Sample ${i + 1}`, fileUrl, ...out });
+    }
+    return res.json({ success: true, results });
+  } catch (err) {
+    return res.status(400).json({ success: false, error: err.message });
   }
 }
