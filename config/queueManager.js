@@ -85,6 +85,18 @@ const QUEUE_CONFIG = {
     concurrency: parseInt(process.env.SQL_CONCURRENCY, 10) || 5,
     timeout: 60000,       // 60s SQL ceiling to accommodate Python sandbox + AI feedback
     description: 'SQL Database Evaluation'
+  },
+
+  powerbi: {
+    jobName: 'powerbi-job',
+    concurrency: Math.min(Math.max(1, parseInt(process.env.POWERBI_CONCURRENCY, 10) || 2), 3),
+    timeout: 180000,      // 180s ceiling (Drive/S3 download + PBIXRay/DuckDB + optional DAX API + AI feedback)
+    limiter: {
+      max: 20,
+      duration: 5000
+    },
+    attempts: 2,
+    description: 'Power BI (.pbix) Evaluation'
   }
 };
 

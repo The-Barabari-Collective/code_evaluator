@@ -7,7 +7,7 @@ WORKDIR /app
 
 COPY package*.json requirements.txt ./
 RUN npm ci --omit=dev
-RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pip && \
+RUN apt-get update && apt-get install -y --no-install-recommends python3 python3-pip libreoffice-writer fonts-dejavu-core && \
     (pip install --no-cache-dir -r requirements.txt --break-system-packages 2>/dev/null || pip install --no-cache-dir -r requirements.txt) && \
     rm -rf /var/lib/apt/lists/*
 

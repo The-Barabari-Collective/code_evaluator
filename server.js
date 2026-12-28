@@ -2,7 +2,7 @@ import express from 'express';
 import dotenv from 'dotenv';
 import path from 'path';
 import { fileURLToPath } from 'url';
-import { evaluate } from './controller/evaluatorController.js';
+import { evaluate, extractPowerBiReferencePackHandler, dryRunPowerBiHandler } from './controller/evaluatorController.js';
 
 import queueManager from './config/queueManager.js';
 import logger from './config/logger.js';
@@ -30,6 +30,7 @@ import { initializePythonWorker, stopPythonWorker } from './workers/pythonWorker
 import { initializeFullstackWorker, stopFullstackWorker } from './workers/fullstackWorker.js';
 import { initializeExcelWorker, stopExcelWorker } from './workers/excelWorker.js';
 import { initializeSqlWorker, stopSqlWorker } from './workers/sqlWorker.js';
+import { initializePowerbiWorker, stopPowerbiWorker } from './workers/powerbiWorker.js';
 
 import { requireApiKey, evaluateRateLimiter } from './middleware/auth.js';
 import webhookRouter from './router/webhookRouter.js';
@@ -88,8 +89,13 @@ async function startServer() {
     await initializeSqlWorker();
     logger.info('✅ SQL worker initialized');
 
+    await initializePowerbiWorker();
+    logger.info('✅ Power BI worker initialized');
+
     // 4. API routes (V-04: rate limit + API-key auth)
     app.post('/evaluate', evaluateRateLimiter, requireApiKey, evaluate);
+    app.post('/powerbi/extract-reference-pack', requireApiKey, extractPowerBiReferencePackHandler);
+    app.post('/powerbi/dry-run', requireApiKey, dryRunPowerBiHandler);
     app.use('/api/webhook', webhookRouter);
 
 
@@ -296,6 +302,7 @@ async function shutdown(signal) {
     await stopFullstackWorker();
     await stopExcelWorker();
     await stopSqlWorker();
+    await stopPowerbiWorker();
     await queueManager.disconnect().catch(() => {});
     logger.info('Shutdown complete');
     clearTimeout(hardExit);

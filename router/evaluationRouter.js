@@ -20,7 +20,7 @@ export async function routeEvaluation(payload) {
     // logger.info(`Job routed: ${type}`, { jobId: job.id });
     // return job;
     if (
-  ['javascript', 'visual', 'python', 'excel', 'sql'].includes(type) &&
+  ['javascript', 'visual', 'python', 'excel', 'sql', 'powerbi'].includes(type) &&
   payload.submissions
 ) {
 
@@ -76,6 +76,17 @@ export async function routeEvaluation(payload) {
           submission.sqlText,
         ideFiles:
           submission.ideFiles,
+        // Power BI-specific fields
+        assignmentName:
+          payload.assignmentName || payload.assignmentTitle || payload.title || 'Power BI Assignment',
+        screenshots:
+          submission.screenshots || payload.screenshots,
+        answerFields:
+          submission.answerFields || payload.answerFields,
+        dueDate:
+          payload.dueDate || submission.dueDate,
+        batchNotApplicableIds:
+          submission.batchNotApplicableIds || payload.batchNotApplicableIds,
         skipCache:
           payload.skipCache || payload.reEvaluate || false,
         reEvaluate:
