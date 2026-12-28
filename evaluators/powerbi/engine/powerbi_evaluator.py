@@ -458,8 +458,10 @@ def _eval_rls_role_check(tc: Dict[str, Any], evidence: Dict[str, Any], full_tabl
 
     if tc.get("factTable") and (tc.get("expectedFactRows") is not None or tc.get("expectedSum") is not None):
         tables = (evidence.get("data_evidence") or {}).get("tables") or []
-        if any(t.get("full_rows_truncated") for t in tables):
-            return {"result_level": "UNABLE_TO_VERIFY", "reason": "Table exceeds in-memory row limit for RLS simulation; requires Power BI Service."}
+        role_tbl = str(matched[0].get("TableName") or matched[0].get("Table") or "").strip().lower()
+        fact_tbl_l = str(tc["factTable"]).strip().lower()
+        if any(t.get("full_rows_truncated") and str(t.get("table_name") or "").strip().lower() in (fact_tbl_l, role_tbl) for t in tables):
+            return {"result_level": "UNABLE_TO_VERIFY", "reason": "Referenced table exceeds in-memory row limit for RLS simulation; requires Power BI Service."}
         tables_by_name = {t["table_name"]: ((full_tables or {}).get(t["table_name"]) or t.get("rows") or t.get("sample_rows") or []) for t in tables if t.get("table_name")}
         rels = (evidence.get("model_evidence") or {}).get("relationships") or []
         sim = simulate_static_rls(matched, tables_by_name, rels, tc["factTable"], sum_column=tc.get("sumColumn"))
@@ -591,24 +593,35 @@ def evaluate_submission(payload: Dict[str, Any]) -> Dict[str, Any]:
             elif tc.get("usePythonDaxFallback") and tc.get("measureName"):
                 # Restricted Python AST DAX fallback evaluating student's actual formula
                 tables = (evidence.get("data_evidence") or {}).get("tables") or []
-                if any(t.get("full_rows_truncated") for t in tables):
-                    res = {"result_level": "UNABLE_TO_VERIFY", "reason": "Table exceeds in-memory Python DAX limit; requires Power BI Service."}
+                m_list = (evidence.get("dax_evidence") or {}).get("measures") or []
+                m_map = {str(m.get("Name") or m.get("MeasureName")): str(m.get("Expression") or "") for m in m_list}
+                target_m = _find_measure(m_list, tc["measureName"], tc.get("formulaHints"))
+                truncated_names = {str(t["table_name"]).lower() for t in tables if t.get("full_rows_truncated") and t.get("table_name")}
+                fc_txt = json.dumps(tc.get("filterContext") or {}).lower()
+                def _hits_truncated(expr_txt: str, seen: Optional[set] = None) -> bool:
+                    seen = seen or set()
+                    low = expr_txt.lower()
+                    if any(tn in low or tn in fc_txt for tn in truncated_names):
+                        return True
+                    for mn, me in m_map.items():
+                        if mn not in seen and f"[{mn.lower()}]" in low:
+                            if _hits_truncated(me, seen | {mn}):
+                                return True
+                    return False
+                if not target_m:
+                    res = {"result_level": "NOT_ATTEMPTED", "reason": f"Measure '{tc['measureName']}' not found in model."}
+                elif truncated_names and _hits_truncated(str(target_m.get("Expression") or "")):
+                    res = {"result_level": "UNABLE_TO_VERIFY", "reason": "Referenced table exceeds in-memory Python DAX limit; requires Power BI Service."}
                 else:
                     t_map = {t["table_name"]: (full_tables.get(t["table_name"]) or t.get("rows") or t.get("sample_rows") or []) for t in tables if t.get("table_name")}
-                    m_list = (evidence.get("dax_evidence") or {}).get("measures") or []
-                    m_map = {str(m.get("Name") or m.get("MeasureName")): str(m.get("Expression") or "") for m in m_list}
                     rels = (evidence.get("model_evidence") or {}).get("relationships") or []
-                    target_m = _find_measure(m_list, tc["measureName"], tc.get("formulaHints"))
-                    if not target_m:
-                        res = {"result_level": "NOT_ATTEMPTED", "reason": f"Measure '{tc['measureName']}' not found in model."}
-                    else:
-                        try:
-                            eng = DaxEngine(t_map, rels, m_map)
-                            val = eng.evaluate_measure(str(target_m.get("Expression") or ""), tc.get("filterContext"))
-                            ok, msg = compare_numeric_values(val, tc.get("expectedValue"), bool(tc.get("allowBlankAsZero")))
-                            res = {"result_level": "FULLY_CORRECT" if ok else "INCORRECT", "reason": f"[Python AST DAX] {msg}", "actual": val, "expected": tc.get("expectedValue"), "execution_route": "PYTHON_AST_FALLBACK"}
-                        except UnsupportedDaxError as uerr:
-                            res = {"result_level": "UNABLE_TO_VERIFY", "reason": f"DAX outside Python fallback grammar: {uerr}"}
+                    try:
+                        eng = DaxEngine(t_map, rels, m_map)
+                        val = eng.evaluate_measure(str(target_m.get("Expression") or ""), tc.get("filterContext"))
+                        ok, msg = compare_numeric_values(val, tc.get("expectedValue"), bool(tc.get("allowBlankAsZero")))
+                        res = {"result_level": "FULLY_CORRECT" if ok else "INCORRECT", "reason": f"[Python AST DAX] {msg}", "actual": val, "expected": tc.get("expectedValue"), "execution_route": "PYTHON_AST_FALLBACK"}
+                    except UnsupportedDaxError as uerr:
+                        res = {"result_level": "UNABLE_TO_VERIFY", "reason": f"DAX outside Python fallback grammar: {uerr}"}
             else:
                 res = {"result_level": "UNABLE_TO_VERIFY", "reason": ex.get("reason") or "DAX execution unavailable."}
         elif t_type in ("REPORT_VISUAL", "SLICER", "CONDITIONAL_FORMATTING", "DRILL_THROUGH"):
