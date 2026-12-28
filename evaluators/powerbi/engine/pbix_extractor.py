@@ -361,7 +361,8 @@ def extract_pbix(
         try:
             from pbixray import PBIXRay
             model = PBIXRay(file_path)
-            table_names = list(getattr(model, "tables", []) or [])
+            raw_tables = getattr(model, "tables", None)
+            table_names = list(raw_tables) if raw_tables is not None else []
             schema_records = _df_to_records(getattr(model, "schema", None), max_rows=None)
             rel_records = _df_to_records(getattr(model, "relationships", None), max_rows=None)
             meas_records = _df_to_records(getattr(model, "dax_measures", None), max_rows=None)
