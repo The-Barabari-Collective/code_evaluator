@@ -55,13 +55,13 @@ jobs:
             echo "📦 Installing production dependencies..."
             npm ci --omit=dev || npm install --omit=dev
 
-            # Install Python dependencies for Excel dual-workbook evaluation
-            echo "🐍 Installing Python dependencies (openpyxl, pandas)..."
-            sudo apt-get update -y && sudo apt-get install -y python3-openpyxl python3-pandas || true
+            # Install Python dependencies for Excel, SQL & Power BI evaluation
+            echo "🐍 Installing Python dependencies..."
+            sudo apt-get update -y && sudo apt-get install -y python3-pip python3-openpyxl python3-pandas || true
             if command -v pip3 &> /dev/null; then
-              pip3 install -r requirements.txt --break-system-packages || pip3 install -r requirements.txt || true
+              pip3 install -r requirements.txt --break-system-packages || pip3 install -r requirements.txt
             elif command -v pip &> /dev/null; then
-              pip install -r requirements.txt || true
+              pip install -r requirements.txt
             fi
 
             # Ensure Playwright dependencies & browser are installed for visual evaluator
@@ -95,7 +95,7 @@ jobs:
             # Reload or start server using PM2
             echo "🔄 Starting / Reloading application with PM2..."
             if pm2 describe central-evaluator > /dev/null 2>&1; then
-              pm2 reload ecosystem.config.cjs --env production || pm2 reload central-evaluator --update-env
+              pm2 reload ecosystem.config.cjs --env production --update-env || pm2 reload central-evaluator --update-env
             else
               pm2 start ecosystem.config.cjs --env production || pm2 start server.js --name "central-evaluator" --time
             fi
